@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "repository": "OWNER/REPOSITORY",
+  "account": "YOUR_GITHUB_LOGIN",
+  "allowed_authors": ["TRUSTED_PR_AUTHOR"],
+  "project_dir": "/absolute/path/to/project",
+  "output_dir": "/absolute/path/to/project/.local-review/github",
+  "engine_dir": "/resolved/path/to/local-review/scripts",
+  "job_config": "/absolute/path/to/project/local-review/job.json",
+  "task_file": "/absolute/path/to/project/local-review/task.md",
+  "publish_comments": false,
+  "allow_candidate_execution": false
+}

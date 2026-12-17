@@ -1,0 +1,15 @@
+.DS_Store
+node_modules/
+config.json
+credentials.json
+connectors/github/config.json
+connectors/slack/config.json
+connectors/slack/credentials.json
+*.log
+__pycache__/
+*.pyc
+.env*
+*.pem
+*.key
+triggers.json
+state.json

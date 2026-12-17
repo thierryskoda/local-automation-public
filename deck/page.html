@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Local Automation</title>
+<link rel="stylesheet" href="/deck.css">
+<script type="module" src="/deck.js"></script>
+</head>
+<body>
+<!--
+THESIS: One glance says what Local Automation listens to for each project and whether anything is running right now.
+OWN-WORLD: A studio patch bay: aluminium faceplates, silkscreened labels, jacks, coloured patch cables, LEDs.
+STORY: Each project is a faceplate. What it listens to sits on the left as input jacks, what handles it sits on the right, and a cable joins them. While work runs, light travels down that cable and the handler's LED glows beside a ticking timer.
+FIRST VIEWPORT: The "now" sentence and the first project faceplate with its cables. Problems appear once, where they apply.
+FORM: Patch panel. Seed 2b701c70, candidate 3 of 7.
+FINISH: Corner screws, jack nuts, cable sag with a soft shadow, LED glow, tabular timers, quiet when idle.
+-->
+<main>
+  <h1 class="now" id="now" aria-live="polite">Connecting…</h1>
+  <div id="projects"></div>
+  <section class="log" aria-labelledby="log-title">
+    <h2 id="log-title">Jobs</h2>
+    <ol id="activity"></ol>
+  </section>
+</main>
+<p class="link-state" id="link" role="status" hidden>Lost the connection. Retrying…</p>
+</body>
+</html>

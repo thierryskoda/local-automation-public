@@ -1,0 +1,19 @@
+[
+  {"name":"PR question", "event":{"repository":"acme/widget","pull_request":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com/acme/widget/pull/7#issuecomment-123"}, "expected":"https://github.com/acme/widget/pull/7#issuecomment-123"},
+  {"name":"review thread", "event":{"repository":"acme/widget","pull_request":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com/acme/widget/pull/7#discussion_r123"}, "expected":"https://github.com/acme/widget/pull/7#discussion_r123"},
+  {"name":"issue question", "event":{"repository":"acme/widget","issue":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com/acme/widget/issues/7#issuecomment-123"}, "expected":"https://github.com/acme/widget/issues/7#issuecomment-123"},
+  {"name":"wrong repository", "event":{"repository":"acme/widget","pull_request":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com/other/widget/pull/7#issuecomment-123"}, "expected":null},
+  {"name":"wrong item", "event":{"repository":"acme/widget","pull_request":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com/acme/widget/pull/8#issuecomment-123"}, "expected":null},
+  {"name":"wrong kind", "event":{"repository":"acme/widget","issue":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com/acme/widget/pull/7#issuecomment-123"}, "expected":null},
+  {"name":"wrong outcome", "event":{"repository":"acme/widget","pull_request":{"number":7}}, "output":{"status":"complete","decision_url":"https://github.com/acme/widget/pull/7#issuecomment-123"}, "expected":null},
+  {"name":"query could leak data", "event":{"repository":"acme/widget","pull_request":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com/acme/widget/pull/7?secret=value#issuecomment-123"}, "expected":null},
+  {"name":"credentials", "event":{"repository":"acme/widget","pull_request":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://user:secret@github.com/acme/widget/pull/7#issuecomment-123"}, "expected":null},
+  {"name":"external host", "event":{"repository":"acme/widget","pull_request":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com.evil.test/acme/widget/pull/7#issuecomment-123"}, "expected":null},
+  {"name":"question body as fragment", "event":{"repository":"acme/widget","pull_request":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com/acme/widget/pull/7#PRIVATE-QUESTION"}, "expected":null},
+  {"name":"missing identity", "event":{"pull_request":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com/acme/widget/pull/7#issuecomment-123"}, "expected":null},
+  {"name":"issue cannot link review", "event":{"repository":"acme/widget","issue":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com/acme/widget/issues/7#discussion_r123"}, "expected":null},
+  {"name":"non-string", "event":{"repository":"acme/widget","issue":{"number":7}}, "output":{"status":"needs_decision","decision_url":{"body":"PRIVATE"}}, "expected":null},
+  {"name":"legacy handler", "event":{"repository":"acme/widget","pull_request":{"number":7}}, "output":{"status":"needs_decision"}, "expected":null},
+  {"name":"trailing newline", "event":{"repository":"acme/widget","pull_request":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com/acme/widget/pull/7#issuecomment-123\n"}, "expected":null},
+  {"name":"repository newline", "event":{"repository":"acme/widget\n","pull_request":{"number":7}}, "output":{"status":"needs_decision","decision_url":"https://github.com/acme/widget\n/pull/7#issuecomment-123"}, "expected":null}
+]

@@ -1,0 +1,25 @@
+{
+  "schema": "local-automation-triggers/v1",
+  "triggers": [
+    {
+      "id": "review-request",
+      "enabled": true,
+      "source": "github",
+      "match": {
+        "kind": "review_requested",
+        "orgs": ["ExampleOrg"],
+        "teams": ["ExampleOrg/example-team"],
+        "include_drafts": false,
+        "exclude_authors": ["dependabot[bot]"]
+      },
+      "run": {
+        "app": "claude",
+        "cwd": "/Users/you/Coding/example-project",
+        "model": "claude-opus-5-5",
+        "reasoning": "high",
+        "name": "Review {repo}#{number}",
+        "prompt": "A pull request is waiting for my review: {url} (GitHub asked: {requested}). Review it with my review skill and draft the comments in this chat; do not post anything on GitHub."
+      }
+    }
+  ]
+}

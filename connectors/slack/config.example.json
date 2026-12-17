@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "pollIntervalSeconds": 30,
+  "notificationTitle": "Project Slack",
+  "subscriptions": [
+    {
+      "subscriptionId": "example/design",
+      "displayName": "Design",
+      "selector": {
+        "kind": "conversation",
+        "conversationId": "C0123456789"
+      }
+    },
+    {
+      "subscriptionId": "example/direct",
+      "displayName": "Direct messages",
+      "selector": {
+        "kind": "ims"
+      }
+    },
+    {
+      "subscriptionId": "example/launch-thread",
+      "displayName": "Launch thread",
+      "selector": {
+        "kind": "thread",
+        "conversationId": "C0123456789",
+        "threadTs": "1710000000.000001"
+      }
+    }
+  ]
+}

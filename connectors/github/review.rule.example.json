@@ -1,0 +1,19 @@
+{
+  "name": "local-review-new-pr-version",
+  "repository": "OWNER/REPOSITORY",
+  "event": "pull_request_changed",
+  "pull_request_authors": ["TRUSTED_PR_AUTHOR"],
+  "command": [
+    "/absolute/path/to/python3",
+    "-B",
+    "/absolute/path/to/local-automation/connectors/github/review_worker.py",
+    "--config",
+    "/absolute/path/to/project/local-review/github.json"
+  ],
+  "working_directory": "/absolute/path/to/project",
+  "timeout_seconds": 10800,
+  "settle_seconds": 0,
+  "coalesce_group": "local-review",
+  "seed_existing": true,
+  "cancel_superseded": true
+}

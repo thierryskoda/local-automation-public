@@ -1,0 +1,175 @@
+{
+  "github_account": "YOUR_GITHUB_LOGIN",
+  "max_parallel_jobs": 3,
+  "rules": [
+    {
+      "name": "review-new-pr-version",
+      "repository": "OWNER/REPOSITORY",
+      "event": "pull_request_changed",
+      "actors": [
+        "TRUSTED_PR_AUTHOR"
+      ],
+      "include_drafts": true,
+      "command": [
+        "./scripts/review-pr",
+        "--activity-event-stdin",
+        "--json",
+        "{pr_number}"
+      ],
+      "working_directory": "/absolute/path/to/project",
+      "timeout_seconds": 7200,
+      "settle_seconds": 90,
+      "coalesce_group": "pr-review",
+      "seed_existing": true,
+      "cancel_superseded": true
+    },
+    {
+      "name": "handle-new-pr-comment",
+      "repository": "OWNER/REPOSITORY",
+      "event": "pull_request_comment",
+      "actors": [
+        "TRUSTED_COMMENT_AUTHOR"
+      ],
+      "include_drafts": true,
+      "command": [
+        "./scripts/review-pr",
+        "--activity-event-stdin",
+        "--json",
+        "{pr_number}"
+      ],
+      "working_directory": "/absolute/path/to/project",
+      "timeout_seconds": 7200,
+      "settle_seconds": 90,
+      "coalesce_group": "pr-review",
+      "cancel_superseded": true
+    },
+    {
+      "name": "fix-failed-pr-check",
+      "repository": "OWNER/REPOSITORY",
+      "event": "pull_request_check_failed",
+      "actors": [
+        "TRUSTED_PR_AUTHOR"
+      ],
+      "command": [
+        "./scripts/fix-pr-check",
+        "--activity-event-stdin",
+        "{pr_number}"
+      ],
+      "working_directory": "/absolute/path/to/project",
+      "timeout_seconds": 7200,
+      "settle_seconds": 90,
+      "coalesce_group": "pr-check-failed",
+      "include_drafts": true
+    },
+    {
+      "name": "review-issue-content",
+      "repository": "OWNER/REPOSITORY",
+      "event": "issue_changed",
+      "issue_authors": [
+        "TRUSTED_ISSUE_AUTHOR"
+      ],
+      "command": [
+        "./scripts/review-issue",
+        "{issue_number}"
+      ],
+      "working_directory": "/absolute/path/to/project",
+      "timeout_seconds": 2100,
+      "settle_seconds": 180,
+      "coalesce_group": "issue-review"
+    },
+    {
+      "name": "review-issue-comment",
+      "repository": "OWNER/REPOSITORY",
+      "event": "issue_comment",
+      "actors": [
+        "TRUSTED_COMMENT_AUTHOR"
+      ],
+      "command": [
+        "./scripts/review-issue",
+        "{issue_number}"
+      ],
+      "working_directory": "/absolute/path/to/project",
+      "timeout_seconds": 2100,
+      "settle_seconds": 180,
+      "coalesce_group": "issue-review"
+    },
+    {
+      "name": "authored-pr-review-comments",
+      "repository": "OWNER/*",
+      "event": "pull_request_comment",
+      "actors": ["TRUSTED_AI_REVIEWER"],
+      "pull_request_authors": ["YOUR_GITHUB_LOGIN"],
+      "include_drafts": true,
+      "command": ["./scripts/handle-review-event"],
+      "working_directory": "/absolute/path/to/project",
+      "timeout_seconds": 7200,
+      "settle_seconds": 90,
+      "coalesce_group": "authored-pr-comments",
+      "preserve_comment_on_head_change": true,
+      "preserve_comment_on_close": false,
+      "continue_partial": true
+    },
+    {
+      "name": "authored-pr-review-reconcile",
+      "repository": "OWNER/*",
+      "event": "pull_request_reconcile",
+      "pull_request_authors": ["YOUR_GITHUB_LOGIN"],
+      "include_drafts": true,
+      "command": ["./scripts/handle-review-event"],
+      "working_directory": "/absolute/path/to/project",
+      "timeout_seconds": 7200,
+      "continue_partial": true,
+      "coalesce_reconciliation_wakes": true
+    },
+    {
+      "name": "codex-pr-mention",
+      "repository": "OWNER/REPOSITORY",
+      "event": "pull_request_comment",
+      "actors": ["TRUSTED_COMMENT_AUTHOR"],
+      "pull_request_authors": ["TRUSTED_PR_AUTHOR"],
+      "mention_only": true,
+      "command": [
+        "python3",
+        "/absolute/path/to/local-automation/connectors/github/mention_worker.py",
+        "--repository", "OWNER/REPOSITORY",
+        "--account", "YOUR_GITHUB_LOGIN",
+        "--allowed-actor", "TRUSTED_COMMENT_AUTHOR",
+        "--allowed-pr-author", "TRUSTED_PR_AUTHOR",
+        "--project-dir", "/absolute/path/to/project",
+        "--kind", "pr", "--number", "{pr_number}"
+      ],
+      "working_directory": "/absolute/path/to/project",
+      "timeout_seconds": 4200
+    },
+    {
+      "name": "codex-issue-mention",
+      "repository": "OWNER/REPOSITORY",
+      "event": "issue_comment",
+      "actors": ["TRUSTED_COMMENT_AUTHOR"],
+      "mention_only": true,
+      "command": [
+        "python3",
+        "/absolute/path/to/local-automation/connectors/github/mention_worker.py",
+        "--repository", "OWNER/REPOSITORY",
+        "--account", "YOUR_GITHUB_LOGIN",
+        "--allowed-actor", "TRUSTED_COMMENT_AUTHOR",
+        "--project-dir", "/absolute/path/to/project",
+        "--kind", "issue", "--number", "{issue_number}"
+      ],
+      "working_directory": "/absolute/path/to/project",
+      "timeout_seconds": 4200
+    },
+    {
+      "name": "project-issue-comment",
+      "repository": "OWNER/REPOSITORY",
+      "event": "issue_comment",
+      "command": [
+        "python3",
+        "/absolute/path/to/project/scripts/issue-comment-handler.py"
+      ],
+      "working_directory": "/absolute/path/to/project",
+      "timeout_seconds": 2700,
+      "run_first": true
+    }
+  ]
+}

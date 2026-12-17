@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "mode": "conversation-batch",
+  "subscriptionId": "example/conversation",
+  "conversationId": "C0123456789",
+  "pollIntervalSeconds": 30,
+  "quietPeriodSeconds": 60,
+  "maxBatchWaitSeconds": 300,
+  "handler": {
+    "command": ["/absolute/path/to/node", "/absolute/path/to/project-handler.mjs"],
+    "cwd": "/absolute/path/to/project"
+  }
+}

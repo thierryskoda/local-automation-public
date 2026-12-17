@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "pollIntervalSeconds": 5,
+  "notificationTitle": "Project WhatsApp",
+  "subscriptions": [
+    {
+      "subscriptionId": "example/project-chat",
+      "displayName": "Project chat",
+      "selector": {
+        "expectedChatName": "Exact WhatsApp chat name"
+      }
+    }
+  ]
+}
