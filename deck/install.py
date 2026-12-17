@@ -29,7 +29,7 @@ def install():
     if not node:
         raise SystemExit("Node.js is not on PATH.")
     if installed() or PLIST.exists():
-        raise SystemExit(f"Deck service already exists. Remove it first: python3 deck/install.py uninstall")
+        raise SystemExit("Deck service already exists. Remove it first: python3 deck/install.py uninstall")
     PLIST.parent.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(LOG_DIR, 0o700)

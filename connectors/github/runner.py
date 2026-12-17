@@ -11,7 +11,6 @@ import os
 import re
 import secrets
 import selectors
-import shutil
 import signal
 import subprocess
 import sys
@@ -21,28 +20,68 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+# launchd runs the script by absolute path. Other callers import this module.
+if not __package__ and sys.path[:1] != [str(Path(__file__).resolve().parents[2])]:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from connectors.github.gh_config import (  # noqa: E402
+    ALLOWED_EVENTS as ALLOWED_EVENTS,
+    MAX_PARALLEL_JOBS_LIMIT as MAX_PARALLEL_JOBS_LIMIT,
+    ORGANIZATION_PATTERN,
+    REPOSITORY_PATTERN,
+    RULE_NAME_PATTERN as RULE_NAME_PATTERN,
+    RunnerError,
+    load_config,
+    load_json_text,
+    require_tools,
+    validate_commands,
+    validate_rule as validate_rule,
+)
+from connectors.github.gh_jobs import (  # noqa: E402
+    configured_flows,
+    delivery_allowed,
+    delivery_binding,
+    exclusive_key,
+    expand_flow_scope,
+    flow_pause_state,
+    flow_scope_matches,
+    job_events,
+    job_matches_flow,
+    job_scope as job_scope,
+    matching_rules,
+    mentions_account,
+    repository_matches,
+    same_pull_request_version,
+)
+from connectors.github.gh_delivery import (  # noqa: E402
+    ARCHIVED_HANDLER_STATUSES as ARCHIVED_HANDLER_STATUSES,
+    ATTENTION_OUTCOMES,
+    attention_is_current,
+    decision_url_for_event,
+    delivery_event,
+    expand_command,
+    handler_attention_status,
+    handler_decision_url,
+    handler_facts,
+)
+from connectors.github.gh_discovery import (  # noqa: E402
+    authored_pr_organizations,
+    conflict_organizations,
+    draft_including_rule_names,
+    has_issue_rules,
+    prepare_authored_pr_baselines,
+    repositories,
+    scans_draft_check_failures,
+    selected_repositories,
+)
+
 
 STATE_VERSION = 1
 MAX_ATTEMPTS = 3
-MAX_PARALLEL_JOBS_LIMIT = 8
 CANCEL_GRACE_SECONDS = 30
 WORKER_TOKEN_PATTERN = re.compile(r"^[0-9a-f]{32}$")
-ATTENTION_OUTCOMES = {"blocked", "needs_decision", "needs_new_head"}
 MAX_COALESCED_EVENTS = 50
 MAX_TERMINAL_JOBS_IN_STATE = 200
-ARCHIVED_HANDLER_STATUSES = {
-    "already_reviewed", "blocked", "clear", "complete", "failed",
-    "needs_decision", "needs_new_head", "no_change", "posted", "skipped",
-}
-ALLOWED_EVENTS = {
-    "pull_request_changed",
-    "pull_request_reconcile",
-    "pull_request_conflicted",
-    "pull_request_comment",
-    "pull_request_check_failed",
-    "issue_changed",
-    "issue_comment",
-}
 FAILED_CHECK_CONCLUSIONS = {"failure", "timed_out"}
 NON_FAILED_CHECK_CONCLUSIONS = {
     "success",
@@ -59,9 +98,6 @@ IN_PROGRESS_CHECK_STATUSES = {
     "requested",
     "pending",
 }
-REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-ORGANIZATION_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/\*$")
-RULE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 CONFLICT_SEARCH = """query($q:String!,$after:String){
   search(query:$q,type:ISSUE,first:100,after:$after){
     issueCount pageInfo{hasNextPage endCursor}
@@ -76,10 +112,6 @@ CONFLICT_RECHECK = """query($owner:String!,$name:String!,$number:Int!){
     pullRequest(number:$number){state author{login} mergeable}
   }
 }"""
-
-
-class RunnerError(RuntimeError):
-    """A concise operational error safe to print to the terminal."""
 
 
 class RunLock:
@@ -252,307 +284,6 @@ def run_command(
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or "no diagnostic output").strip()
         raise RunnerError(f"Command failed: {command[0]}\n{detail}") from exc
-
-
-def load_json_text(text: str, source: str) -> Any:
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise RunnerError(f"{source} contains invalid JSON: {exc}") from exc
-
-
-def load_config(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        raise RunnerError(f"Config file not found: {path}")
-    value = load_json_text(path.read_text(encoding="utf-8"), str(path))
-    if not isinstance(value, dict):
-        raise RunnerError("Config must be a JSON object.")
-    if not {"github_account", "rules"} <= set(value) <= {"github_account", "rules", "max_parallel_jobs"}:
-        raise RunnerError("Config must contain github_account, rules, and optionally max_parallel_jobs.")
-    account = value.get("github_account")
-    rules = value.get("rules")
-    if not isinstance(account, str) or not account:
-        raise RunnerError("github_account must be a non-empty string.")
-    if not isinstance(rules, list) or not rules:
-        raise RunnerError("rules must be a non-empty array.")
-    parallel = value.get("max_parallel_jobs", 1)
-    if type(parallel) is not int or not 1 <= parallel <= MAX_PARALLEL_JOBS_LIMIT:
-        raise RunnerError(f"max_parallel_jobs must be between 1 and {MAX_PARALLEL_JOBS_LIMIT}.")
-
-    names: set[str] = set()
-    for index, rule in enumerate(rules):
-        validate_rule(rule, index)
-        if (ORGANIZATION_PATTERN.fullmatch(rule["repository"])
-                and rule["event"] in {"pull_request_comment", "pull_request_reconcile"}
-                and rule.get("pull_request_authors") != [account]):
-            raise RunnerError(f"Rule {rule['name']} requires the signed-in account as its sole PR author.")
-        if rule["name"] in names:
-            raise RunnerError(f"Rule name is duplicated: {rule['name']}")
-        names.add(rule["name"])
-    for rule in rules:
-        for target in rule.get("supersedes_rules", []):
-            if target not in names:
-                raise RunnerError(
-                    f"Rule {rule['name']} supersedes unknown rule {target}."
-                )
-            if target == rule["name"]:
-                raise RunnerError(f"Rule {rule['name']} cannot supersede itself.")
-            target_rule = next(item for item in rules if item["name"] == target)
-            if target_rule["repository"] != rule["repository"]:
-                raise RunnerError(
-                    f"Rule {rule['name']} cannot supersede a rule for another repository."
-                )
-        if rule.get("continue_partial") and not any(
-            candidate["repository"] == rule["repository"]
-            and candidate["event"] == "pull_request_reconcile"
-            and candidate.get("continue_partial", False)
-            for candidate in rules
-        ):
-            raise RunnerError(
-                f"Rule {rule['name']} continue_partial requires a pull_request_reconcile rule for its repository."
-            )
-    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for rule in rules:
-        group = rule.get("coalesce_group")
-        if group:
-            groups.setdefault((rule["repository"], group), []).append(rule)
-    for (_repository, group), grouped_rules in groups.items():
-        reference = grouped_rules[0]
-        for rule in grouped_rules[1:]:
-            issue_group = reference["event"].startswith("issue_") and rule["event"].startswith("issue_")
-            comparable = [
-                "repository",
-                "command",
-                "working_directory",
-                "timeout_seconds",
-                "settle_seconds",
-                "mention_only",
-                "cancel_superseded",
-                "include_drafts",
-                "continue_partial",
-                "preserve_comment_on_head_change",
-                "preserve_comment_on_close",
-            ]
-            if not issue_group:
-                comparable.extend(("actors", "pull_request_authors"))
-            defaults = {
-                "timeout_seconds": 900,
-                "settle_seconds": 0,
-                "mention_only": False,
-                "cancel_superseded": False,
-                "include_drafts": False,
-                "continue_partial": False,
-                "preserve_comment_on_head_change": False,
-                "preserve_comment_on_close": False,
-            }
-            if any(
-                rule.get(field, defaults.get(field))
-                != reference.get(field, defaults.get(field))
-                for field in comparable
-            ):
-                raise RunnerError(
-                    f"Rules in coalesce_group {group} must share their repository, "
-                    "command, working directory, timeout, settle window, and PR filters."
-                )
-            if reference["event"].startswith("issue_") != rule["event"].startswith("issue_"):
-                raise RunnerError(f"Rules in coalesce_group {group} cannot mix issues and PRs.")
-    return value
-
-
-def validate_rule(rule: Any, index: int) -> None:
-    if not isinstance(rule, dict):
-        raise RunnerError(f"Rule {index + 1} must be a JSON object.")
-    allowed = {
-        "name",
-        "repository",
-        "event",
-        "actors",
-        "pull_request_authors",
-        "issue_authors",
-        "command",
-        "working_directory",
-        "timeout_seconds",
-        "settle_seconds",
-        "supersedes_rules",
-        "coalesce_group",
-        "seed_existing",
-        "mention_only",
-        "run_first",
-        "cancel_superseded",
-        "include_drafts",
-        "continue_partial",
-        "coalesce_reconciliation_wakes",
-        "preserve_comment_on_head_change",
-        "preserve_comment_on_close",
-    }
-    unknown = set(rule) - allowed
-    required = {"name", "repository", "event", "command", "working_directory"}
-    missing = required - set(rule)
-    if missing or unknown:
-        raise RunnerError(
-            f"Rule {index + 1} has invalid fields; missing={sorted(missing)}, "
-            f"unknown={sorted(unknown)}."
-        )
-    name = rule["name"]
-    repository = rule["repository"]
-    event = rule["event"]
-    command = rule["command"]
-    working_directory = rule["working_directory"]
-    if not isinstance(name, str) or not RULE_NAME_PATTERN.fullmatch(name):
-        raise RunnerError(f"Rule {index + 1} has an invalid name.")
-    organization_rule = isinstance(repository, str) and ORGANIZATION_PATTERN.fullmatch(repository)
-    if not isinstance(repository, str) or not (
-        REPOSITORY_PATTERN.fullmatch(repository)
-        or (event in {"pull_request_conflicted", "pull_request_comment", "pull_request_reconcile"}
-            and organization_rule)
-    ):
-        raise RunnerError(f"Rule {name} repository must be owner/name, or owner/* for supported PR events.")
-    if not isinstance(event, str) or event not in ALLOWED_EVENTS:
-        raise RunnerError(f"Rule {name} has unsupported event {event!r}.")
-    if not isinstance(command, list) or not command or not all(
-        isinstance(argument, str) and argument for argument in command
-    ):
-        raise RunnerError(f"Rule {name} command must be a non-empty string array.")
-    for argument in command:
-        if "{" in argument or "}" in argument:
-            placeholder = "{issue_number}" if event.startswith("issue_") else "{pr_number}"
-            if argument != placeholder:
-                raise RunnerError(
-                    f"Rule {name} may only use {placeholder} as a complete argument."
-                )
-    if not isinstance(working_directory, str):
-        raise RunnerError(f"Rule {name} working_directory must be a string.")
-    cwd = Path(working_directory).expanduser()
-    if not cwd.is_dir():
-        raise RunnerError(f"Rule {name} working_directory does not exist: {cwd}")
-    actors = rule.get("actors")
-    if actors is not None and (
-        not isinstance(actors, list)
-        or not actors
-        or not all(isinstance(actor, str) and actor for actor in actors)
-    ):
-        raise RunnerError(f"Rule {name} actors must be a non-empty string array.")
-    pull_request_authors = rule.get("pull_request_authors")
-    if pull_request_authors is not None and (
-        not isinstance(pull_request_authors, list)
-        or not pull_request_authors
-        or not all(
-            isinstance(author, str) and author for author in pull_request_authors
-        )
-    ):
-        raise RunnerError(
-            f"Rule {name} pull_request_authors must be a non-empty string array."
-        )
-    issue_authors = rule.get("issue_authors")
-    if issue_authors is not None and (
-        not isinstance(issue_authors, list)
-        or not issue_authors
-        or not all(isinstance(author, str) and author for author in issue_authors)
-    ):
-        raise RunnerError(f"Rule {name} issue_authors must be a non-empty string array.")
-    if issue_authors is not None and not event.startswith("issue_"):
-        raise RunnerError(f"Rule {name} issue_authors applies only to issue events.")
-    if pull_request_authors is not None and event.startswith("issue_"):
-        raise RunnerError(f"Rule {name} pull_request_authors applies only to PR events.")
-    mention_only = rule.get("mention_only", False)
-    if type(mention_only) is not bool:
-        raise RunnerError(f"Rule {name} mention_only must be true or false.")
-    if mention_only and event not in {"pull_request_comment", "issue_comment"}:
-        raise RunnerError(f"Rule {name} mention_only applies only to comment events.")
-    if mention_only and actors is None:
-        raise RunnerError(f"Rule {name} mention_only requires an actors allowlist.")
-    timeout = rule.get("timeout_seconds", 900)
-    if type(timeout) is not int or not 1 <= timeout <= 86_400:
-        raise RunnerError(f"Rule {name} timeout_seconds must be between 1 and 86400.")
-    settle = rule.get("settle_seconds", 0)
-    if type(settle) is not int or not 0 <= settle <= 3_600:
-        raise RunnerError(f"Rule {name} settle_seconds must be between 0 and 3600.")
-    coalesce_group = rule.get("coalesce_group")
-    if coalesce_group is not None and (
-        not isinstance(coalesce_group, str)
-        or not RULE_NAME_PATTERN.fullmatch(coalesce_group)
-    ):
-        raise RunnerError(f"Rule {name} coalesce_group has an invalid name.")
-    seed_existing = rule.get("seed_existing", False)
-    if type(seed_existing) is not bool:
-        raise RunnerError(f"Rule {name} seed_existing must be true or false.")
-    if seed_existing and event != "pull_request_changed":
-        raise RunnerError(
-            f"Rule {name} seed_existing is only valid for pull_request_changed."
-        )
-    include_drafts = rule.get("include_drafts", False)
-    if type(include_drafts) is not bool:
-        raise RunnerError(f"Rule {name} include_drafts must be true or false.")
-    if include_drafts and event not in {"pull_request_changed", "pull_request_reconcile", "pull_request_comment", "pull_request_check_failed", "pull_request_conflicted"}:
-        raise RunnerError(
-            f"Rule {name} include_drafts is only valid for PR change, comment, check failure, or conflict events."
-        )
-    continue_partial = rule.get("continue_partial", False)
-    if type(continue_partial) is not bool:
-        raise RunnerError(f"Rule {name} continue_partial must be true or false.")
-    if continue_partial and event.startswith("issue_"):
-        raise RunnerError(f"Rule {name} continue_partial applies only to PR events.")
-    coalesce_wakes = rule.get("coalesce_reconciliation_wakes", False)
-    if type(coalesce_wakes) is not bool or (coalesce_wakes and (
-        event != "pull_request_reconcile" or not continue_partial or coalesce_group is not None or settle != 0
-    )):
-        raise RunnerError(f"Rule {name} coalesce_reconciliation_wakes requires an ungrouped PR reconciliation rule with continue_partial and no settle delay.")
-    if type(rule.get("run_first", False)) is not bool:
-        raise RunnerError(f"Rule {name} run_first must be true or false.")
-    cancel_superseded = rule.get("cancel_superseded", False)
-    if type(cancel_superseded) is not bool:
-        raise RunnerError(f"Rule {name} cancel_superseded must be true or false.")
-    if cancel_superseded and event.startswith("issue_"):
-        raise RunnerError(f"Rule {name} cancel_superseded applies only to PR events.")
-    preserve = rule.get("preserve_comment_on_head_change", False)
-    if type(preserve) is not bool or (preserve and event != "pull_request_comment"):
-        raise RunnerError(f"Rule {name} preserve_comment_on_head_change applies only to PR comments.")
-    preserve_closed = rule.get("preserve_comment_on_close", False)
-    if type(preserve_closed) is not bool or (preserve_closed and (
-            event != "pull_request_comment" or cancel_superseded)):
-        raise RunnerError(f"Rule {name} preserve_comment_on_close requires PR comments without cancellation.")
-    supersedes = rule.get("supersedes_rules")
-    if supersedes is not None and (
-        not isinstance(supersedes, list)
-        or not supersedes
-        or not all(
-            isinstance(target, str) and RULE_NAME_PATTERN.fullmatch(target)
-            for target in supersedes
-        )
-        or len(set(supersedes)) != len(supersedes)
-    ):
-        raise RunnerError(
-            f"Rule {name} supersedes_rules must be a unique, non-empty rule-name array."
-        )
-
-
-def require_tools() -> None:
-    if shutil.which("gh") is None:
-        raise RunnerError("Missing required command: gh")
-
-
-def validate_commands(config: dict[str, Any]) -> None:
-    for rule in config["rules"]:
-        program = rule["command"][0]
-        if "/" in program:
-            path = Path(program).expanduser()
-            if not path.is_absolute():
-                path = Path(rule["working_directory"]).expanduser() / path
-            valid = path.is_file() and os.access(path, os.X_OK)
-        else:
-            valid = shutil.which(program) is not None
-        if not valid:
-            raise RunnerError(
-                f"Rule {rule['name']} command is not executable: {program}"
-            )
-        if (re.fullmatch(r"python(?:\d+(?:\.\d+)*)?|node(?:js)?", Path(program).name)
-                and len(rule["command"]) > 1
-                and not rule["command"][1].startswith("-")):
-            script = Path(rule["command"][1]).expanduser()
-            if not script.is_absolute():
-                script = Path(rule["working_directory"]).expanduser() / script
-            if not script.is_file():
-                raise RunnerError(f"Rule {rule['name']} script does not exist: {script}")
 
 
 def verify_identity(account: str) -> None:
@@ -775,37 +506,6 @@ def save_state(state: dict[str, Any]) -> None:
     os.replace(temporary_path, directory / "state.json")
 
 
-def repositories(config: dict[str, Any]) -> list[str]:
-    return sorted({rule["repository"] for rule in config["rules"]
-                   if REPOSITORY_PATTERN.fullmatch(rule["repository"])})
-
-
-def repository_matches(rule: dict[str, Any], repository: str) -> bool:
-    selector = rule["repository"]
-    return selector == repository or (
-        rule["event"] in {"pull_request_conflicted", "pull_request_comment", "pull_request_reconcile"}
-        and selector.casefold() == (repository.split("/", 1)[0] + "/*").casefold()
-    )
-
-
-def authored_pr_organizations(config: dict[str, Any]) -> list[str]:
-    return sorted({rule["repository"].split("/", 1)[0] for rule in config["rules"]
-                   if rule["event"] in {"pull_request_comment", "pull_request_reconcile"}
-                   and ORGANIZATION_PATTERN.fullmatch(rule["repository"])})
-
-
-def prepare_authored_pr_baselines(config: dict[str, Any], state: dict[str, Any], timestamp: str) -> None:
-    baselines = state.setdefault("authored_pr_baselines", {})
-    for organization in authored_pr_organizations(config):
-        baselines.setdefault(organization.casefold(), timestamp)
-
-
-def conflict_organizations(config: dict[str, Any]) -> list[str]:
-    return sorted({rule["repository"].split("/", 1)[0] for rule in config["rules"]
-                   if rule["event"] == "pull_request_conflicted"
-                   and ORGANIZATION_PATTERN.fullmatch(rule["repository"])})
-
-
 def list_authored_pull_requests(organization: str, account: str) -> list[dict[str, Any]]:
     """A complete org-wide snapshot; an incomplete page must never clear an episode."""
     query = f"org:{organization} is:pr is:open author:{account}"
@@ -996,28 +696,6 @@ def initial_repository_state(
     }
 
 
-def has_issue_rules(config: dict[str, Any], repository: str) -> bool:
-    return any(
-        rule["repository"] == repository and rule["event"].startswith("issue_")
-        for rule in config["rules"]
-    )
-
-
-def scans_draft_check_failures(config: dict[str, Any], repository: str) -> bool:
-    return any(
-        rule["repository"] == repository
-        and rule["event"] == "pull_request_check_failed"
-        and rule.get("include_drafts", False)
-        for rule in config["rules"]
-    )
-
-
-def draft_including_rule_names(config: dict[str, Any]) -> set[str]:
-    return {
-        rule["name"] for rule in config["rules"] if rule.get("include_drafts", False)
-    }
-
-
 def initialize_issue_state(repo_state: dict[str, Any], repository: str) -> None:
     # An explicit baseline prevents activating a rule from replaying old issues.
     baseline_started_at = now()
@@ -1057,85 +735,6 @@ def seed(config: dict[str, Any]) -> int:
     save_state(state)
     print(f"Seeded {len(state['repositories'])} repository baseline(s); no action ran.")
     return 0
-
-
-def matching_rules(
-    config: dict[str, Any], repository: str, event: dict[str, Any],
-    *, source_body: str | None = None,
-) -> list[dict[str, Any]]:
-    matches = []
-    event_name = event["event"]
-    actor = event.get("actor")
-    pull = event.get("pull_request") if isinstance(event.get("pull_request"), dict) else {}
-    pr_author = pull.get("author") if isinstance(pull, dict) else None
-    issue = event.get("issue") if isinstance(event.get("issue"), dict) else {}
-    issue_author = issue.get("author") if isinstance(issue, dict) else None
-    for rule in config["rules"]:
-        if rule["event"] != event_name or not repository_matches(rule, repository):
-            continue
-        allowed_actors = rule.get("actors")
-        if allowed_actors is not None and actor not in allowed_actors:
-            continue
-        allowed_authors = rule.get("pull_request_authors")
-        if allowed_authors is not None and pr_author not in allowed_authors:
-            continue
-        allowed_issue_authors = rule.get("issue_authors")
-        if allowed_issue_authors is not None and issue_author not in allowed_issue_authors:
-            continue
-        if pull.get("draft") and not rule.get("include_drafts", False):
-            continue
-        if event_name == "issue_comment" and event.get("action") == "edited" and not rule.get("mention_only"):
-            continue
-        if rule.get("mention_only"):
-            body = source_body
-            if body is None:
-                comment = event.get("comment")
-                body = comment.get("body") if isinstance(comment, dict) else None
-            if not isinstance(actor, str) or actor.casefold() == config["github_account"].casefold() or not mentions_account(body, config["github_account"]):
-                continue
-        matches.append(rule)
-    return matches
-
-
-def mentions_account(body: Any, account: str) -> bool:
-    """A GitHub @handle, not part of an email address or longer username."""
-    return isinstance(body, str) and re.search(
-        rf"(?<![A-Za-z0-9-])@{re.escape(account)}(?![A-Za-z0-9-])",
-        body,
-        flags=re.IGNORECASE,
-    ) is not None
-
-
-def delivery_binding(config: dict[str, Any], rule: dict[str, Any]) -> str:
-    """Bind a retry to the handler and permissions of its whole delivery group."""
-    group = rule.get("coalesce_group")
-    members = [rule] if not group else [
-        item for item in config.get("rules", [rule])
-        if item.get("coalesce_group") == group and item.get("repository") == rule.get("repository")
-    ]
-    fields = ("repository", "event", "coalesce_group", "actors", "pull_request_authors",
-              "issue_authors", "include_drafts", "mention_only", "command", "working_directory")
-    policies = sorted(json.dumps([member.get(key) for key in fields]) for member in members)
-    return hashlib.sha256(json.dumps([config.get("github_account"), policies]).encode()).hexdigest()
-
-
-def delivery_allowed(config, rule, job, binding: str) -> bool:
-    if "delivery_binding" in job:
-        return job["delivery_binding"] == binding
-    # Legacy jobs can prove only the permissions in retained event metadata.
-    # Missing evidence (for example a redacted mention) requires manual review.
-    group = rule.get("coalesce_group")
-    events = job_events(job)
-    for event in events:
-        if not isinstance(event.get("event"), str) or not isinstance(event.get("repository"), str):
-            return False
-        matches = matching_rules(config, event["repository"], event)
-        if rule in matches:
-            continue
-        if not group or not any(item.get("coalesce_group") == group and
-                                item["repository"] == rule["repository"] for item in matches):
-            return False
-    return bool(events)
 
 
 def queue_event(
@@ -1263,89 +862,6 @@ def queue_event(
                 queued_at + timedelta(seconds=settle_seconds)
             ).isoformat().replace("+00:00", "Z")
         state["jobs"][job_id] = job
-
-
-def job_events(job: dict[str, Any]) -> list[dict[str, Any]]:
-    events = job.get("events")
-    if isinstance(events, list):
-        return [event for event in events if isinstance(event, dict)]
-    event = job.get("event")
-    return [event] if isinstance(event, dict) else []
-
-
-def flow_scope_matches(configured: str, actual: str) -> bool:
-    """Match a configured flow selector without combining jobs across repositories."""
-    if configured == actual:
-        return True
-    if not configured.startswith("group:") or not actual.startswith("group:"):
-        return False
-    try:
-        selector, group = configured.removeprefix("group:").split(":", 1)
-        repository, actual_group = actual.removeprefix("group:").split(":", 1)
-    except ValueError:
-        return False
-    if group != actual_group:
-        return False
-    if selector.casefold() == repository.casefold():
-        return True
-    return bool(ORGANIZATION_PATTERN.fullmatch(selector) and REPOSITORY_PATTERN.fullmatch(repository)
-                and selector.casefold() == (repository.split("/", 1)[0] + "/*").casefold())
-
-
-def expand_flow_scope(scope: str, config: dict[str, Any]) -> list[str]:
-    """Keep old rule-scoped holds effective when their rule now belongs to a group."""
-    if not scope.startswith("rule:"):
-        return [scope]
-    rule = next((rule for rule in config["rules"] if rule["name"] == scope.removeprefix("rule:")), None)
-    if not rule or not rule.get("coalesce_group"):
-        return [scope]
-    return [scope, f"group:{rule['repository']}:{rule['coalesce_group']}"]
-
-
-def job_scope(job: dict[str, Any]) -> str:
-    events = job_events(job)
-    repository = events[0].get("repository") if events else "unknown"
-    group = job.get("coalesce_group")
-    if not isinstance(group, str):
-        coalesce_key = job.get("coalesce_key")
-        group = coalesce_key.split(":", 1)[0] if isinstance(coalesce_key, str) else None
-    return (
-        f"group:{repository}:{group}"
-        if group
-        else f"rule:{job.get('rule', 'unknown')}"
-    )
-
-
-def job_matches_flow(scope: str, job: dict[str, Any], config: dict[str, Any]) -> bool:
-    """Honor old rule-scoped jobs and pauses without rewriting queued events."""
-    controls = expand_flow_scope(scope, config)
-    actual_scope = job_scope(job)
-    if any(flow_scope_matches(control, actual_scope) for control in controls):
-        return True
-    if actual_scope != f"rule:{job.get('rule', 'unknown')}":
-        return False
-    rule = next((rule for rule in config["rules"] if rule["name"] == job.get("rule")), None)
-    events = job_events(job)
-    repository = events[0].get("repository") if events else None
-    if not rule or not rule.get("coalesce_group") or not isinstance(repository, str):
-        return False
-    configured = f"group:{rule['repository']}:{rule['coalesce_group']}"
-    actual = f"group:{repository}:{rule['coalesce_group']}"
-    return flow_scope_matches(configured, actual) and any(flow_scope_matches(control, actual) for control in controls)
-
-
-def same_pull_request_version(
-    first: dict[str, Any], second: dict[str, Any]
-) -> bool:
-    first_pr = first.get("pull_request")
-    second_pr = second.get("pull_request")
-    return (
-        isinstance(first_pr, dict)
-        and isinstance(second_pr, dict)
-        and first.get("repository") == second.get("repository")
-        and first_pr.get("number") == second_pr.get("number")
-        and first_pr.get("head_sha") == second_pr.get("head_sha")
-    )
 
 
 def supersede_jobs_covered_by_completed_work(
@@ -2184,71 +1700,6 @@ def discover_check_failures(
         repo_state.pop("draft_baseline_check_run_ids", None)
 
 
-def expand_command(rule: dict[str, Any], event: dict[str, Any]) -> list[str]:
-    if "issue" in event:
-        number = event["issue"].get("number")
-        if type(number) is not int or number < 1:
-            raise RunnerError(f"Job for rule {rule['name']} has no valid issue number.")
-        return [str(number) if argument == "{issue_number}" else argument for argument in rule["command"]]
-    pull_request = event.get("pull_request")
-    number = pull_request.get("number") if isinstance(pull_request, dict) else None
-    if type(number) is not int or number < 1:
-        raise RunnerError(f"Job for rule {rule['name']} has no valid PR number.")
-    return [str(number) if argument == "{pr_number}" else argument for argument in rule["command"]]
-
-
-def delivery_event(job: dict[str, Any]) -> dict[str, Any]:
-    events = job_events(job)
-    if not events:
-        raise RunnerError("Queued job has no valid events.")
-    custody = job.get("closed_custody_only", False)
-    if type(custody) is not bool:
-        raise RunnerError("Invalid closed-comment custody mode.")
-    if custody:
-        first = events[0]
-        primary = job.get("event")
-        repository = first.get("repository")
-        pr = first.get("pull_request") or {}
-        if (not isinstance(primary, dict) or primary != first
-                or "issue" in first or not isinstance(pr, dict) or type(pr.get("number")) is not int
-                or pr["number"] < 1 or ("events" in job and not isinstance(job["events"], list))
-                or (len(events) > 1 and not job.get("coalesce_key"))
-                or (isinstance(job.get("events"), list)
-                and len(job["events"]) != len(events))
-                or any(event.get("event") != "pull_request_comment"
-                       or event.get("repository") != repository
-                       or not isinstance(event.get("pull_request"), dict)
-                       or event["pull_request"].get("number") != pr["number"]
-                       for event in events)):
-            raise RunnerError("Closed-comment custody requires a single-PR comment batch.")
-    if not job.get("coalesce_key"):
-        if len(events) > 1 and all(event.get("event") == "pull_request_reconcile" for event in events):
-            return {**events[0], "reconciliation_wake_ids": [event["id"] for event in events]}
-        return {**events[0], **({"delivery_mode": "closed_pr_custody"} if custody else {})}
-    first = events[0]
-    event_ids = sorted(str(event.get("id", "")) for event in events)
-    fingerprint = hashlib.sha256("\n".join(event_ids).encode()).hexdigest()[:20]
-    if "issue" in first:
-        return {
-            "schema_version": 1,
-            "id": f"issue_activity:{fingerprint}",
-            "event": "issue_activity",
-            "repository": first["repository"],
-            "issue": first["issue"],
-            "events": events,
-        }
-    return {
-        "schema_version": 1,
-        "id": f"pull_request_activity:{fingerprint}",
-        "event": "pull_request_activity",
-        "repository": first["repository"],
-        "actor": events[-1]["actor"],
-        "pull_request": first["pull_request"],
-        "events": events,
-        **({"delivery_mode": "closed_pr_custody"} if custody else {}),
-    }
-
-
 def prune_terminal_jobs(state: dict[str, Any]) -> None:
     # Persist retirement before evicting the newer result/head that proves it.
     # Otherwise a retained late-finishing question could become current again.
@@ -2358,27 +1809,6 @@ def terminal_receipt(job_id: str, job: dict[str, Any]) -> dict[str, Any]:
         for field in ("stdout_sha256", "handler_status", "handler_pr_number", "handler_head_sha"):
             if field in job:
                 receipt[field] = job[field]
-    return receipt
-
-
-def handler_facts(output: str) -> dict[str, Any]:
-    receipt: dict[str, Any] = {}
-    if isinstance(output, str):
-        receipt["stdout_sha256"] = hashlib.sha256(output.encode()).hexdigest()
-        try:
-            result = json.loads(output)
-        except json.JSONDecodeError:
-            result = None
-        if isinstance(result, dict):
-            status = result.get("status")
-            if isinstance(status, str) and status in ARCHIVED_HANDLER_STATUSES:
-                receipt["handler_status"] = status
-            result_number = result.get("pr_number")
-            if type(result_number) is int and result_number > 0:
-                receipt["handler_pr_number"] = result_number
-            result_head = result.get("reviewed_head_sha")
-            if isinstance(result_head, str) and re.fullmatch(r"[0-9a-f]{40}", result_head):
-                receipt["handler_head_sha"] = result_head
     return receipt
 
 
@@ -2520,75 +1950,6 @@ def run_handler_command(
     return completed
 
 
-def handler_attention_status(output: str) -> str | None:
-    try:
-        outcome = json.loads(output)
-    except (json.JSONDecodeError, TypeError):
-        return None
-    if isinstance(outcome, dict):
-        status = outcome.get("status")
-        if isinstance(status, str) and status in ATTENTION_OUTCOMES:
-            return status
-    return None
-
-
-def decision_url_for_event(value: Any, event: dict[str, Any]) -> str | None:
-    """Accept only a comment on this exact source item, without free-form text."""
-    repository = event.get("repository")
-    kind = "pull_request" if isinstance(event.get("pull_request"), dict) else "issue"
-    subject = event.get(kind) or {}
-    number = subject.get("number") if isinstance(subject, dict) else None
-    if (not isinstance(repository, str) or not REPOSITORY_PATTERN.fullmatch(repository)
-            or type(number) is not int or number <= 0 or not isinstance(value, str)):
-        return None
-    route = "pull" if kind == "pull_request" else "issues"
-    anchor = r"(?:issuecomment-[1-9][0-9]*|discussion_r[1-9][0-9]*|pullrequestreview-[1-9][0-9]*)" if kind == "pull_request" else r"issuecomment-[1-9][0-9]*"
-    pattern = rf"https://github\.com/{re.escape(repository)}/{route}/{number}#{anchor}"
-    return value if re.fullmatch(pattern, value) else None
-
-
-def handler_decision_url(output: str, event: dict[str, Any]) -> str | None:
-    try:
-        outcome = json.loads(output)
-    except (json.JSONDecodeError, TypeError):
-        return None
-    if not isinstance(outcome, dict) or outcome.get("status") != "needs_decision":
-        return None
-    return decision_url_for_event(outcome.get("decision_url"), event)
-
-
-def attention_is_current(job: dict[str, Any], jobs: list[dict[str, Any]]) -> bool:
-    """History stays inspectable; newer heads or completed owning runs retire attention."""
-    if job.get("attention_retired") is True:
-        return False
-    def identity(record: dict[str, Any]) -> tuple[Any, str, Any]:
-        event = record.get("event") or {}
-        kind = "pull_request" if isinstance(event.get("pull_request"), dict) else "issue"
-        subject = event.get(kind) or {}
-        return event.get("repository"), kind, subject.get("number")
-
-    def order(record: dict[str, Any]) -> tuple[str, str]:
-        return record.get("finished_at", ""), record.get("queued_at", "")
-
-    key = identity(job)
-    if (not isinstance(key[0], str) or not REPOSITORY_PATTERN.fullmatch(key[0])
-            or type(key[2]) is not int or key[2] <= 0):
-        return True  # Legacy/incomplete records cannot retire another item's question.
-    head = (job.get("event", {}).get("pull_request") or {}).get("head_sha")
-    for candidate in jobs:
-        if candidate is job or identity(candidate) != key:
-            continue
-        candidate_head = (candidate.get("event", {}).get("pull_request") or {}).get("head_sha")
-        if (head and candidate_head and head != candidate_head
-                and candidate.get("queued_at", "") >= job.get("queued_at", "")):
-            return False
-        if (candidate_head == head and candidate.get("rule") == job.get("rule")
-                and candidate.get("status") == "complete"
-                and order(candidate) > order(job)):
-            return False
-    return True
-
-
 def handler_continuation(output: str) -> str | None:
     """Read the due time from a successful project's PARTIAL receipt."""
     try:
@@ -2602,17 +1963,6 @@ def handler_continuation(output: str) -> str | None:
         raise RunnerError("PARTIAL handler result has no next_due_at timestamp.")
     parse_time(due_at, "PARTIAL next_due_at")
     return due_at
-
-
-def exclusive_key(job: dict[str, Any]) -> str:
-    """Jobs sharing this key never run at the same time: one job per PR or issue across all rules."""
-    events = job_events(job)
-    first = events[0] if events else {}
-    subject = first.get("pull_request") if "pull_request" in first else first.get("issue")
-    number = subject.get("number") if isinstance(subject, dict) else None
-    if type(number) is not int:
-        return f"{job_scope(job)}:unknown"
-    return f"{first.get('repository')}#{number}"
 
 
 def record_failure(job: dict[str, Any], detail: str) -> None:
@@ -3043,29 +2393,7 @@ def run_once(config: dict[str, Any], config_path: Path, *, wait: bool = False) -
 
 def poll(config: dict[str, Any], state: dict[str, Any], poll_started_at: str) -> None:
     prepare_authored_pr_baselines(config, state, poll_started_at)
-    selected = set(repositories(config))
-    organizations = authored_pr_organizations(config)
-    for organization in organizations:
-        selected.update(pr["repository"] for pr in list_authored_pull_requests(
-            organization, config["github_account"]))
-        # Continue until previously tracked PRs have had a confirmed close wake.
-        selected.update(repository for repository, value in state["repositories"].items()
-                        if repository.split("/", 1)[0].casefold() == organization.casefold()
-                        and value.get("reconcile_open_pull_requests"))
-        wildcard_names = {rule["name"] for rule in config["rules"]
-                          if rule["event"] in {"pull_request_comment", "pull_request_reconcile"}
-                          and rule["repository"].casefold() == (organization + "/*").casefold()}
-        for job in state["jobs"].values():
-            continuation_due = (job.get("status") == "complete" and job.get("outcome_status") == "PARTIAL"
-                                and job.get("continuation_due_at") and not job.get("continuation_queued_at"))
-            if job.get("rule") not in wildcard_names or (job.get("status") in {"complete", "superseded", "failed_terminal"}
-                                                           and not continuation_due):
-                continue
-            for event in job_events(job):
-                repository = event.get("repository")
-                if isinstance(repository, str) and repository.split("/", 1)[0].casefold() == organization.casefold():
-                    selected.add(repository)
-    for repository in sorted(selected):
+    for repository in selected_repositories(config, state, list_authored_pull_requests):
         pull_requests = list_pull_requests(repository)
         if repository not in state["repositories"]:
             recover_existing = any(
@@ -3201,25 +2529,6 @@ def show_status() -> int:
         )
     )
     return 0
-
-
-def configured_flows(config: dict[str, Any]) -> dict[str, list[str]]:
-    flows: dict[str, list[str]] = {}
-    for rule in config["rules"]:
-        group = rule.get("coalesce_group")
-        scope = (f"group:{rule['repository']}:{group}" if group
-                 else f"rule:{rule['name']}")
-        flows.setdefault(scope, []).append(rule["name"])
-    return flows
-
-
-def flow_pause_state(scope: str, paused: set[str], config: dict[str, Any]) -> tuple[bool, bool, list[str]]:
-    relevant = [hold for hold in sorted(paused)
-                if any(flow_scope_matches(control, scope) or flow_scope_matches(scope, control)
-                       for control in expand_flow_scope(hold, config))]
-    fully_paused = any(flow_scope_matches(control, scope) for hold in relevant
-                       for control in expand_flow_scope(hold, config))
-    return fully_paused, bool(relevant) and not fully_paused, relevant
 
 
 def show_flows(config: dict[str, Any]) -> int:

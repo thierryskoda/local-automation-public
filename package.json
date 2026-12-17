@@ -7,9 +7,17 @@
     "test": "npm run test:node && npm run test:python",
     "test:node": "node --test",
     "test:python": "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/github -v && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/routines -v",
-    "check": "node --check bin/local-automation.mjs && node --check supervisor/manager.mjs && node --check supervisor/cli.mjs && node --check connectors/whatsapp/monitor.mjs && node --check connectors/whatsapp/capture-worker.mjs && node --check connectors/whatsapp/local-store.mjs && node --check connectors/slack/monitor.mjs && node --check connectors/slack/client.mjs && node --check connectors/slack/jobs.mjs && node --check agents/app-server.mjs && node --check agents/chat.mjs && node --check agents/connected-tools.mjs && node --check connectors/sheets/client.mjs && node --check connectors/sheets/monitor.mjs && node --check connectors/sheets/cli.mjs && node --check connectors/drive-comments/client.mjs && node --check connectors/drive-comments/monitor.mjs && node --check connectors/drive-comments/cli.mjs && node --check connectors/gmail/client.mjs && node --check connectors/gmail/monitor.mjs && node --check connectors/gmail/cli.mjs && node --check agents/screen.mjs && node --check agents/claude-agent.mjs && node --check triggers/config.mjs && node --check triggers/github.mjs && node --check triggers/desktop.mjs && node --check triggers/runner.mjs && node --check triggers/cli.mjs && node --check agents/reviewer.mjs && node --check deck/snapshot.mjs && node --check deck/server.mjs && node --check deck/deck.js && python3 -m py_compile connectors/github/*.py tests/github/*.py routines/*.py tests/routines/*.py deck/install.py && npm test"
+    "check": "node scripts/syntax.mjs && npm test",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.strict.json",
+    "lint": "biome lint --diagnostic-level=error agents bin connectors core deck scripts supervisor tests triggers && ruff check connectors deck routines tests",
+    "quality": "npm run typecheck && npm run lint && biome format core/*.ts agents/*.ts scripts/*.mjs && ruff format --check connectors/github/gh_*.py && npm run check"
   },
   "engines": {
     "node": ">=24"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.3.8",
+    "@types/node": "24.19.5",
+    "typescript": "5.9.3"
   }
 }

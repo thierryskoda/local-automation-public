@@ -15,6 +15,8 @@ Local Automation is a macOS runtime for independently supervised local connector
 
 The repository provides shared mechanics—private atomic state, overlap locks, bounded delivery retries, sanitized health, and LaunchAgent installation—without pretending that different sources share cursor or completeness semantics.
 
+[Developer setup, architecture diagram and connector guide](CONTRIBUTING.md)
+
 ## Try it locally
 
 Run `npm run check` from the repository root to check syntax and run the tests.

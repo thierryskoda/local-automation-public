@@ -1,0 +1,28 @@
+name: Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  quality:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install developer tools
+        run: |
+          npm ci --ignore-scripts
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/python" -m pip install -r requirements-dev.txt
+      - name: Check types, lint, formatting, syntax and tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/home" "$RUNNER_TEMP/tmp"
+          env -i PATH="$RUNNER_TEMP/tools/bin:$PATH" HOME="$RUNNER_TEMP/home" TMPDIR="$RUNNER_TEMP/tmp" npm run quality

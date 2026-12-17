@@ -49,3 +49,12 @@ test('queue bounds automatic failures and permits exact manual retry', () => {
   assert.equal(queue[0].status, 'pending');
   assert.equal(queue[0].attempts, 0);
 });
+
+test('Slack timestamps stay strings for both message and thread delivery', () => {
+  for (const extra of [{}, { jobId: event.subscriptionId }]) {
+    const slack = { ...event, source: 'slack', payload: { ...extra, messageTs: '123.450000' } };
+    assert.equal(enqueueEvents([], [slack])[0].payload.messageTs, '123.450000');
+    slack.payload.messageTs = 123.45;
+    assert.throws(() => enqueueEvents([], [slack]), { code: 'QUEUE_INVALID' });
+  }
+});

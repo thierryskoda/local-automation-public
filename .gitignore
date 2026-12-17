@@ -13,3 +13,6 @@ __pycache__/
 *.key
 triggers.json
 state.json
+
+.venv/
+.ruff_cache/

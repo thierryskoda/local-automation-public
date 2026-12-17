@@ -1,8 +1,9 @@
+// @ts-check
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runJsonHandler } from '../../core/json-handler.mjs';
+import { isHandler, runJsonHandler } from '../../core/json-handler.ts';
 import { AutomationError } from '../../core/errors.mjs';
 import { requireSubscriptionId } from '../../core/event-queue.mjs';
 import { acquireProcessLock, readPrivateJson, writePrivateJson } from '../../core/private-state.mjs';
@@ -32,11 +33,7 @@ export function validateConfig(v) {
     || v.schemaVersion !== 1 || typeof v.fileId !== 'string' || !/^[a-zA-Z0-9_-]{10,128}$/.test(v.fileId)
     || v.pollIntervalSeconds !== 30) fail('INVALID_DRIVE_COMMENTS_CONFIG');
   try { requireSubscriptionId(v.subscriptionId); } catch { fail('INVALID_DRIVE_COMMENTS_CONFIG'); }
-  if (!exact(v.handler, ['command', 'cwd']) || !Array.isArray(v.handler.command)
-    || v.handler.command.length < 1 || v.handler.command.length > 20
-    || v.handler.command.some((arg) => typeof arg !== 'string' || arg.length > 4096 || /[\x00-\x1f\x7f]/.test(arg))
-    || !path.isAbsolute(v.handler.command[0]) || typeof v.handler.cwd !== 'string'
-    || !path.isAbsolute(v.handler.cwd) || v.handler.cwd.length > 4096 || /[\x00-\x1f\x7f]/.test(v.handler.cwd)) {
+  if (!isHandler(v.handler)) {
     fail('INVALID_DRIVE_COMMENTS_CONFIG');
   }
   return { schemaVersion: 1, subscriptionId: v.subscriptionId, fileId: v.fileId, pollIntervalSeconds: 30,
@@ -174,6 +171,7 @@ export async function seedMonitor(options) {
     return safeStatus(state);
   } finally { release(); }
 }
+/** @returns {import('../../core/json-handler.ts').DriveReceipt} */
 function validateResult(result) {
   if (!object(result) || Object.keys(result).some((k) => !['status', 'receipt', 'code'].includes(k))
     || !['running', 'complete', 'blocked', 'busy', 'failed'].includes(result.status)

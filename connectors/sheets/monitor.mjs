@@ -1,9 +1,10 @@
+// @ts-check
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { runJsonHandler } from '../../core/json-handler.mjs';
+import { isHandler, runJsonHandler } from '../../core/json-handler.ts';
 import { AutomationError } from '../../core/errors.mjs';
 import { requireSubscriptionId } from '../../core/event-queue.mjs';
 import { acquireProcessLock, readPrivateJson, writePrivateJson } from '../../core/private-state.mjs';
@@ -51,11 +52,7 @@ export function validateConfig(value) {
   if (!value.inputHeaders.includes(value.keyHeader)
     || value.inputHeaders.some((header) => !value.headers.includes(header))) fail('INVALID_SHEETS_CONFIG');
   const handler = value.handler;
-  if (!hasExactKeys(handler, ['command', 'cwd']) || !Array.isArray(handler.command)
-    || handler.command.length < 1 || handler.command.length > 20
-    || handler.command.some((arg) => typeof arg !== 'string' || arg.length > 4096 || /[\x00-\x1f\x7f]/.test(arg))
-    || !path.isAbsolute(handler.command[0]) || typeof handler.cwd !== 'string'
-    || !path.isAbsolute(handler.cwd) || handler.cwd.length > 4096 || /[\x00-\x1f\x7f]/.test(handler.cwd)) {
+  if (!isHandler(handler)) {
     fail('INVALID_SHEETS_CONFIG');
   }
   return { schemaVersion: 1, subscriptionId, spreadsheetId: value.spreadsheetId, sheetId: value.sheetId,
@@ -136,7 +133,7 @@ function validateSavedRows(rows, config) {
       });
     })] };
   let canonical;
-  try { canonical = canonicalizeRows(source, config); } catch { fail('SHEETS_STATE_INVALID'); }
+  try { canonical = canonicalizeRows(source, config); } catch { return fail('SHEETS_STATE_INVALID'); }
   if (JSON.stringify(canonical.rows) !== JSON.stringify(rows)) fail('SHEETS_STATE_INVALID');
 }
 
@@ -242,6 +239,7 @@ export async function seedMonitor(options) {
   } finally { release(); }
 }
 
+/** @returns {import('../../core/json-handler.ts').SheetsReceipt} */
 function validateResult(result) {
   if (!isObject(result) || Object.keys(result).some((key) => !['status', 'receipt', 'code'].includes(key))
     || !['running', 'complete', 'superseded', 'busy', 'failed'].includes(result.status)

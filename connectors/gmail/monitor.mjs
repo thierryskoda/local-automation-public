@@ -1,8 +1,9 @@
+// @ts-check
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runJsonHandler } from '../../core/json-handler.mjs';
+import { isHandler, runJsonHandler } from '../../core/json-handler.ts';
 import { AutomationError } from '../../core/errors.mjs';
 import { requireSubscriptionId } from '../../core/event-queue.mjs';
 import { acquireProcessLock, readPrivateJson, writePrivateJson } from '../../core/private-state.mjs';
@@ -47,11 +48,8 @@ export function validateConfig(v) {
     requireSubscriptionId(v.subscriptionId);
     if (Object.hasOwn(v, 'query')) validateQuery(v.query);
   } catch { fail('INVALID_GMAIL_CONFIG'); }
-  if (!exact(v.handler, ['command', 'cwd']) || !Array.isArray(v.handler.command) || v.handler.command.length !== 2
-    || v.handler.command.some((arg) => typeof arg !== 'string' || !path.isAbsolute(arg)
-      || arg.length > 4096 || /[\x00-\x1f\x7f]/.test(arg))
-    || typeof v.handler.cwd !== 'string' || !path.isAbsolute(v.handler.cwd)
-    || v.handler.cwd.length > 4096 || /[\x00-\x1f\x7f]/.test(v.handler.cwd)) fail('INVALID_GMAIL_CONFIG');
+  if (!isHandler(v.handler) || v.handler.command.length !== 2
+    || !path.isAbsolute(v.handler.command[1])) fail('INVALID_GMAIL_CONFIG');
   return { schemaVersion: 1, subscriptionId: v.subscriptionId, account: v.account, pollIntervalSeconds: 60,
     ...(Object.hasOwn(v, 'query') ? { query: v.query } : {}),
     handler: { command: [...v.handler.command], cwd: v.handler.cwd } };
@@ -197,6 +195,7 @@ function append(state, config, ids, now) {
       createdAt: now }, delivery: queued() });
   }
 }
+/** @returns {import('../../core/json-handler.ts').Receipt} */
 function validateResult(result) {
   if (!object(result) || Object.keys(result).some((k) => !['status', 'receipt', 'code'].includes(k))
     || !['complete', 'running', 'failed', 'busy'].includes(result.status)

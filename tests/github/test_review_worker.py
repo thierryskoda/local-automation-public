@@ -1,6 +1,5 @@
 """Synthetic effect-boundary tests; fake provider outputs are not AI judgments."""
 
-import importlib.util
 import fcntl
 import json
 import os
@@ -15,8 +14,8 @@ from unittest.mock import patch
 
 DIRECTORY = Path(__file__).resolve().parents[2] / "connectors" / "github"
 sys.path.insert(0, str(DIRECTORY))
-import review_worker as worker
-import runner as event_runner
+import review_worker as worker  # noqa: E402
+import runner as event_runner  # noqa: E402
 
 
 class FakeGitHub:

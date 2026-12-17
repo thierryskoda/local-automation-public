@@ -219,9 +219,12 @@ class AuthoredPRDiscoveryTest(unittest.TestCase):
                 state["repositories"]["acme/widget"] = runner.initial_repository_state([pr()])
                 repo_state = state["repositories"]["acme/widget"]
                 repo_state["comment_baseline"] = "2026-11-04T11:00:00Z"
-                if mode == "uninitialized": repo_state["comment_versions_initialized"] = False
-                if mode == "timestamp": repo_state["comment_versions"]["review_summary:71"] = "2026-11-04T12:01:00Z"
-                if mode == "seen_only": repo_state["seen_comment_ids"] = ["review_summary:71"]
+                if mode == "uninitialized":
+                    repo_state["comment_versions_initialized"] = False
+                if mode == "timestamp":
+                    repo_state["comment_versions"]["review_summary:71"] = "2026-11-04T12:01:00Z"
+                if mode == "seen_only":
+                    repo_state["seen_comment_ids"] = ["review_summary:71"]
                 with patch.object(runner, "list_comments", return_value=[("review_summary", review("new"))]):
                     runner.discover_comments(config, state, "acme/widget", [pr()], "2026-11-04T12:02:00Z")
                 jobs = list(state["jobs"].values())
