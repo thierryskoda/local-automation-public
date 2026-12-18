@@ -46,7 +46,9 @@ export function withAdmissionLock(stateDir, operation) {
   try { return operation(); } finally { release(); }
 }
 
-export function withExclusiveAdmission(stateDir, key, policy, workflow, reserve) {
+// `sameRule` maps a project's local workflow name to its built-in rule, so one rule reached
+// under two names is still one participant.
+export function withExclusiveAdmission(stateDir, key, policy, workflow, sameRule, reserve) {
   return withAdmissionLock(stateDir, () => {
     const folder = path.join(stateDir, 'receipts');
     const ownFile = path.join(folder, `${key}.json`);
@@ -70,7 +72,7 @@ export function withExclusiveAdmission(stateDir, key, policy, workflow, reserve)
     let effective = resolveExclusive(policy, own?.exclusive);
     if (!effective) {
       const inherited = others.filter(item => item.policy && !TERMINAL.has(item.other?.state)
-        && item.policy.legacyWorkflows.includes(workflow)).map(item => item.policy);
+        && item.policy.legacyWorkflows.map(sameRule).includes(sameRule(workflow))).map(item => item.policy);
       const groups = new Set(inherited.map(item => item.group));
       if (groups.size > 1) throw new AutomationError('CHAT_EXCLUSIVE_STATE_INVALID', 'Legacy chat coordination is ambiguous.');
       effective = inherited[0] ?? null;
@@ -81,7 +83,7 @@ export function withExclusiveAdmission(stateDir, key, policy, workflow, reserve)
     for (const item of others) {
       const { name, other, policy: otherPolicy } = item;
       const matches = effective && (otherPolicy?.group === effective.group
-        || (!otherPolicy && effective.legacyWorkflows.includes(other?.workflow)));
+        || (!otherPolicy && effective.legacyWorkflows.map(sameRule).includes(other?.ruleWorkflow ?? sameRule(other?.workflow))));
       if (matches) {
         if (other?.schema !== 'local-automation-chat/v1' || other.key !== name.slice(0, -5)
             || !['pending', 'delivering', 'queued', 'uncertain', 'done', 'failed', 'superseded'].includes(other.state)) {

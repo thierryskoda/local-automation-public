@@ -33,8 +33,21 @@ entry records the work to make one repository enough.
   restores the setup, command and recovery sections that the first public
   README left out.
 
-Verification: `npm run check` passed with 469 Node, 206 GitHub and 17 routine
+An independent security review of the first version found no way for a request
+alone to gain capability through a local name. It found five defects, all fixed
+before publication. The launcher re-read the file at each rule decision, so an
+edit during a turn could drop a sandbox setting or skip a check; names are now
+resolved once per request. Reconcile and archive read a saved receipt through
+the current file; receipts now record their built-in rule. Coordination groups
+compared raw names, a non-string profile passed validation, and the two writer
+profiles compared the worktree root differently. A policy file is also ignored
+when the state folder path is relative. Not changed: a `project-agent` chat runs
+with the user's normal tools and could edit the policy file like any other file.
+
+Verification: `npm run check` passed with 474 Node, 206 GitHub and 17 routine
 tests; type checks and Biome lint passed. Ruff was not run locally. New tests
 cover local names, a custom worktree root, the case sequence under a local event
-name, an end-to-end case continuation and nine invalid policy files. No
-LaunchAgent, private configuration or live provider was changed.
+name, an end-to-end case continuation, a policy file removed during a turn, a
+receipt read after its name is removed, shared coordination and twelve invalid
+policy files. Archiving a chat delivered under a local profile name has no
+direct test. No LaunchAgent, private configuration or live provider was changed.

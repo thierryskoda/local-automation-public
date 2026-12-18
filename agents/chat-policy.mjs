@@ -44,12 +44,15 @@ function localNameMap(value, isRule) {
 
 export function loadLocalNames(stateDir) {
   const file = path.join(stateDir, 'policy.json');
-  const policy = lstatSync(file, { throwIfNoEntry: false })
+  // A relative state folder would resolve inside whichever folder a chat runs in.
+  const policy = path.isAbsolute(stateDir) && lstatSync(file, { throwIfNoEntry: false })
     ? readPrivateJson(file, 'CHAT_POLICY_INVALID', 64 * 1024) : { schemaVersion: 1 };
   if (!policy || typeof policy !== 'object' || Array.isArray(policy) || policy.schemaVersion !== 1
       || Object.keys(policy).some((field) => !POLICY_FIELDS.has(field))
       || (policy.worktreeRoot !== undefined && (typeof policy.worktreeRoot !== 'string'
-        || !path.isAbsolute(policy.worktreeRoot) || /[\u0000-\u001f\u007f]/.test(policy.worktreeRoot)))) {
+        || !path.isAbsolute(policy.worktreeRoot) || /[\u0000-\u001f\u007f]/.test(policy.worktreeRoot)
+        || path.resolve(policy.worktreeRoot) !== policy.worktreeRoot
+        || [path.parse(policy.worktreeRoot).root, process.env.HOME].includes(policy.worktreeRoot)))) {
     throw new AutomationError('CHAT_POLICY_INVALID', 'The private chat policy file is invalid.');
   }
   return {
@@ -64,14 +67,34 @@ export function loadLocalNames(stateDir) {
 // request itself.
 export function policyView(request, names) {
   return { ...request,
-    profile: names.profileNames[request.profile] ?? request.profile,
-    workflow: names.workflowNames[request.workflow] ?? request.workflow };
+    profile: (typeof request.profile === 'string' && names.profileNames[request.profile]) || request.profile,
+    workflow: (typeof request.workflow === 'string' && names.workflowNames[request.workflow]) || request.workflow };
+}
+
+// The rule names a saved receipt ran under. A receipt made under a local name records them,
+// so a later policy edit cannot change how its turn is reconciled or archived. An older
+// receipt is read through the current names and must still resolve to a built-in profile.
+export function receiptRule(receipt, stateDir) {
+  const view = policyView(receipt, loadLocalNames(stateDir));
+  const rule = { profile: receipt.ruleProfile ?? view.profile, workflow: receipt.ruleWorkflow ?? view.workflow };
+  if (!isChatProfile(rule.profile)) {
+    throw new AutomationError('CHAT_POLICY_UNSUPPORTED', 'The chat receipt names no known capability profile.');
+  }
+  return rule;
 }
 
 export function validateRequest(request, stateDir) {
+  return resolveRequest(request, stateDir).request;
+}
+
+// One read of the local names decides every rule for a request: `rule` carries the built-in
+// profile and workflow, and `sameRule` maps any workflow name the same way.
+export function resolveRequest(request, stateDir) {
   const names = loadLocalNames(stateDir);
   const OFFLINE_WORKTREES = names.worktreeRoot ?? path.join(stateDir, 'worktrees');
-  const FIX_CLONES = `${OFFLINE_WORKTREES}/cursor-fix`;
+  let worktreeRoot = OFFLINE_WORKTREES;
+  try { worktreeRoot = realpathSync(OFFLINE_WORKTREES); } catch { /* A missing root fails the checks below. */ }
+  const FIX_CLONES = path.join(worktreeRoot, 'cursor-fix');
 
   if (!request || typeof request !== 'object' || Array.isArray(request)) {
     throw new AutomationError('CHAT_REQUEST_INVALID', 'The project chat request is invalid.');
@@ -85,7 +108,7 @@ export function validateRequest(request, stateDir) {
       || /[\u0000-\u001f\u007f]/.test(request.eventId)
       || typeof request.workflow !== 'string' || !/^[a-z][a-z0-9-]{1,63}$/.test(request.workflow)
       || request.key !== chatKey(request.eventId, request.workflow)
-      || !isChatProfile(view.profile) || typeof request.cwd !== 'string'
+      || typeof request.profile !== 'string' || !isChatProfile(view.profile) || typeof request.cwd !== 'string'
       || !path.isAbsolute(request.cwd) || /[\u0000-\u001f\u007f]/.test(request.cwd)
       || typeof request.name !== 'string' || /[\u0000-\u001f\u007f]/.test(request.name)
       || !request.name || request.name.length > 120 || typeof request.text !== 'string'
@@ -201,7 +224,8 @@ export function validateRequest(request, stateDir) {
       throw new AutomationError('CHAT_POLICY_UNSUPPORTED', 'The PR fix writer needs its own workflow and one project-made clone.');
     }
   }
-  return request;
+  return { request, names, rule: { profile: view.profile, workflow: view.workflow },
+    sameRule: (workflow) => names.workflowNames[workflow] ?? workflow };
 }
 
 export function assertExclusiveFresh(request, policy) {

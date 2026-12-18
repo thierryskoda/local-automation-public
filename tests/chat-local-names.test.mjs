@@ -5,8 +5,10 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { startOptions } from '../agents/chat-options.ts';
+import { withExclusiveAdmission } from '../agents/chat-exclusive.mjs';
 import { CHAT_RECEIPT_SCHEMA, chatKey, clientCaseSequence, loadLocalNames, policyView,
-  validateRequest } from '../agents/chat-policy.mjs';
+  receiptRule, resolveRequest, validateRequest } from '../agents/chat-policy.mjs';
+import { writePrivateJson } from '../core/private-state.mjs';
 
 function fixture(policy, run) {
   const stateDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'chat-names-test-')));
@@ -99,6 +101,9 @@ test('an unsafe or widening policy file stops every request', () => {
     { schemaVersion: 1, profileNames: { 'acme-agent': 'acme-other' } },
     { schemaVersion: 1, eventNames: { 'acme-case': 'pr-research' } },
     { schemaVersion: 1, profileNames: ['read-only-apps'] },
+    { schemaVersion: 1, worktreeRoot: '/' },
+    { schemaVersion: 1, worktreeRoot: '/private/tmp/worktrees/' },
+    { schemaVersion: 1, worktreeRoot: '/private/tmp/../tmp/worktrees' },
   ];
   for (const policy of invalid) {
     fixture(policy, (stateDir) => {
@@ -117,5 +122,45 @@ test('names that collide with object properties are not treated as local names',
     const names = loadLocalNames(stateDir);
     assert.equal(policyView({ profile: 'constructor', workflow: 'toString' }, names).profile, 'constructor');
     assert.equal(policyView({ profile: 'constructor', workflow: 'toString' }, names).workflow, 'toString');
+  });
+});
+
+test('a profile must be a string even when it would map to a local name', () => {
+  fixture(NAMES, (stateDir) => {
+    const writer = request({ workflow: 'pr-bot-fix', profile: ['acme-pr-writer'] });
+    assert.throws(() => validateRequest(writer, stateDir), { code: 'CHAT_REQUEST_INVALID' });
+  });
+});
+
+test('a receipt keeps the rule it ran under after the local names change', () => {
+  fixture(NAMES, (stateDir) => {
+    const { rule } = resolveRequest(request({ workflow: 'acme-page-check', model: 'gpt-6-sol', timeoutMs: 60_000 }), stateDir);
+    assert.deepEqual(rule, { profile: 'read-only-apps', workflow: 'client-page-check' });
+    const recorded = { profile: 'acme-pr-writer', workflow: 'pr-bot-fix', ruleProfile: 'offline-workspace-worktree' };
+    const older = { profile: 'acme-pr-writer', workflow: 'pr-bot-fix' };
+    assert.equal(receiptRule(recorded, stateDir).profile, 'offline-workspace-worktree');
+    assert.equal(receiptRule(older, stateDir).profile, 'offline-workspace-worktree');
+    rmSync(path.join(stateDir, 'policy.json'));
+    assert.equal(receiptRule(recorded, stateDir).profile, 'offline-workspace-worktree');
+    // Without its recorded rule or a current name, the receipt is refused, not treated as unrestricted.
+    assert.throws(() => receiptRule(older, stateDir), { code: 'CHAT_POLICY_UNSUPPORTED' });
+  });
+});
+
+test('a relative state folder never supplies local names', () => {
+  const names = loadLocalNames('relative/chats');
+  assert.equal(names.worktreeRoot, undefined);
+  assert.deepEqual(Object.keys(names.workflowNames), []);
+});
+
+test('one rule reached under a local name and its built-in name shares a coordination group', () => {
+  fixture(undefined, (stateDir) => {
+    const key = 'a'.repeat(32);
+    writePrivateJson(path.join(stateDir, 'receipts', `${key}.json`), { schema: CHAT_RECEIPT_SCHEMA, key,
+      state: 'pending', workflow: 'acme-bot-fix', exclusive: { group: 'acme.writer', legacyWorkflows: ['acme-bot-fix'] } });
+    const sameRule = (workflow) => ({ 'acme-bot-fix': 'pr-bot-fix' })[workflow] ?? workflow;
+    const admit = (map) => withExclusiveAdmission(stateDir, 'b'.repeat(32), null, 'pr-bot-fix', map, (admitted) => admitted);
+    assert.throws(() => admit(sameRule), { code: 'CHAT_EXCLUSIVE_BUSY' });
+    assert.equal(admit((workflow) => workflow), null);
   });
 });

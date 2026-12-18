@@ -257,6 +257,14 @@ beside the chat receipts in `~/Library/Application Support/Local Automation/chat
 Every field except `schemaVersion` is optional. A local name only selects an
 existing rule, and that rule's limits still apply. Receipts and chat keys keep
 the name the project sent, so adding the file does not replay or orphan earlier
-events. `worktreeRoot` replaces the default worktree folder above. A file that is
+events. `worktreeRoot` replaces the default worktree folder above; write it without
+a trailing slash or `..`, and not as `/` or your home folder. A file that is
 readable by others, has an unknown field, renames a built-in name or points at an
 unknown rule stops every chat request until it is fixed.
+
+The names are read once when a request is accepted. A receipt made under a local
+name records the built-in rule it ran under, so editing the file later does not
+change how that turn is checked, reconciled or archived. A receipt from before this
+file existed is read through the current names; if its name is removed, reconcile
+and archive refuse it. Coordination groups treat a local name and its built-in name
+as the same workflow.

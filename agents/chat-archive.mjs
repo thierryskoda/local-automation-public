@@ -4,12 +4,18 @@ import path from 'node:path';
 import { AutomationError } from '../core/errors.mjs';
 import { acquireProcessLock, readPrivateJson } from '../core/private-state.mjs';
 import { AppServerClient, lockdownConfig } from './app-server.mjs';
-import { CHAT_RECEIPT_SCHEMA, DEFAULT_CHAT_STATE_DIR, isChatProfile } from './chat.mjs';
+import { CHAT_RECEIPT_SCHEMA, DEFAULT_CHAT_STATE_DIR } from './chat.mjs';
+import { receiptRule } from './chat-policy.mjs';
 
 const KEY = /^[0-9a-f]{32,64}$/;
 const HASH = /^[0-9a-f]{64}$/;
 const THREAD_ID = /^[0-9a-f-]{36}$/;
 const digest = value => createHash('sha256').update(value).digest('hex');
+
+// A receipt delivered under a project's local profile name records its built-in profile.
+function hasKnownProfile(receipt) {
+  try { return Boolean(receiptRule(receipt, DEFAULT_CHAT_STATE_DIR)); } catch { return false; }
+}
 
 // The project must verify the event outcome before calling this operation. A
 // delivery receipt and a matching final answer do not establish task success.
@@ -24,7 +30,7 @@ export async function archiveCompletedDelivery(key, {
   try {
     const receipt = readPrivateJson(path.join(stateDir, 'receipts', `${key}.json`), 'CHAT_RECEIPT_INVALID', 512 * 1024);
     if (receipt.schema !== CHAT_RECEIPT_SCHEMA || receipt.key !== key || receipt.state !== 'done'
-        || !isChatProfile(receipt.profile) || !['start', 'continue'].includes(receipt.intent)
+        || !hasKnownProfile(receipt) || !['start', 'continue'].includes(receipt.intent)
         || !receipt.request || receipt.request.key !== key || receipt.request.profile !== receipt.profile
         || (receipt.intent === 'start' ? receipt.request.threadId !== undefined
           : receipt.request.threadId !== receipt.threadId)

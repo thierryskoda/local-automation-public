@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -56,6 +56,33 @@ test('a case under local names continues its predecessor with the bound read-onl
     await assert.rejects(deliverChat({ ...second, threadId: '00000000-0000-7000-8000-000000000001' },
       { stateDir, agent }), (error) => ['CHAT_CASE_PREDECESSOR_INVALID', 'CHAT_RECEIPT_MISMATCH'].includes(error.code));
   } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('removing the local names during a turn does not change that turn', async () => {
+  const stateDir = mkdtempSync(path.join(os.tmpdir(), 'chat-names-delivery-'));
+  const policyFile = path.join(DEFAULT_CHAT_STATE_DIR, 'policy.json');
+  const otherCase = 'd'.repeat(64);
+  const eventId = `acme-case:${otherCase}:turn:1`;
+  const first = { ...caseRequest(1), eventId, caseId: otherCase, key: chatKey(eventId, 'acme-case-review') };
+  try {
+    const receipt = await deliverChat(first, { stateDir, agent: { async startThread(input) {
+      assert.equal(input.readOnlyTask, true);
+      renameSync(policyFile, `${policyFile}.away`);
+      input.onCreated(thread);
+      return { threadId: thread, reply: 'first complete' };
+    } } });
+    assert.equal(receipt.state, 'done');
+    const raw = JSON.parse(readFileSync(path.join(stateDir, 'receipts', `${first.key}.json`)));
+    assert.equal(raw.workflow, 'acme-case-review');
+    assert.equal(raw.ruleWorkflow, 'client-case-review');
+    // Only the case rule saves the whole request, so this shows the rule held to the end.
+    assert.deepEqual(raw.request, first);
+    // With the names gone, the same request is no longer accepted.
+    await assert.rejects(deliverChat(first, { stateDir, agent: {} }), { code: 'CHAT_POLICY_UNSUPPORTED' });
+  } finally {
+    renameSync(`${policyFile}.away`, policyFile);
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
