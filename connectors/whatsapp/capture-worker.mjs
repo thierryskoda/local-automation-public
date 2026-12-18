@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 
 import { AutomationError } from '../../core/errors.mjs';
 import { acquireProcessLock, readPrivateJson, writePrivateJson, writePrivateText } from '../../core/private-state.mjs';
-import { readLocalChatAfter } from './local-store.mjs';
+import { LocalStoreError, readLocalChatAfter } from './local-store.mjs';
 import { defaultMonitorPaths, validateMonitorConfig } from './monitor.mjs';
 
 export const CAPTURE_LABEL = 'org.localautomation.local-automation.whatsapp-capture';
@@ -147,6 +147,12 @@ function loadState(statePath, config) {
   const expected = [...config.subscriptions].sort();
   const actual = Object.keys(state.cursors).sort();
   if (expected.join(',') !== actual.join(',')) throw new CaptureError('CAPTURE_STATE_INVALID', 'Capture cursors do not match the configured subscriptions.');
+  const unavailable = state.unavailableSubscriptionIds ?? [];
+  if (!Array.isArray(unavailable) || new Set(unavailable).size !== unavailable.length
+    || unavailable.some((id) => !expected.includes(id))
+    || !(state.lastPartialCaptureAt == null || validTimestamp(state.lastPartialCaptureAt))) {
+    throw new CaptureError('CAPTURE_STATE_INVALID', 'The WhatsApp capture failure state is invalid.');
+  }
   for (const cursor of Object.values(state.cursors)) {
     if (!Number.isSafeInteger(cursor) || cursor < 0) throw new CaptureError('CAPTURE_STATE_INVALID', 'A capture cursor is invalid.');
   }
@@ -301,29 +307,52 @@ export async function runCapture({
     const subscriptions = loadMonitorSubscriptions(monitorConfigPath, config.subscriptions);
     let state = loadState(statePath, config);
     let capturedMessageCount = 0;
+    const unavailableSubscriptionIds = [];
     for (const subscription of subscriptions) {
       let cursor = state.cursors[subscription.subscriptionId];
       while (true) {
-        const page = await readAfter({ ...subscription.selector, afterLocalSequence: cursor, limit: BATCH_SIZE });
+        let page;
+        try {
+          page = await readAfter({ ...subscription.selector, afterLocalSequence: cursor, limit: BATCH_SIZE });
+        } catch (error) {
+          if (!(error instanceof LocalStoreError) || error.code !== 'CHAT_NOT_FOUND') throw error;
+          unavailableSubscriptionIds.push(subscription.subscriptionId);
+          break;
+        }
         const capturedAt = new Date(now()).toISOString();
         capturedMessageCount += persistBatch({ config, subscription, messages: page.messages, capturedAt });
-        cursor = page.nextLocalSequence;
-        state = {
-          ...state,
-          lastSuccessfulCaptureAt: capturedAt,
-          cursors: { ...state.cursors, [subscription.subscriptionId]: cursor },
-          lastErrorCode: null,
-        };
-        writePrivateJson(statePath, state);
+        if (page.nextLocalSequence !== cursor) {
+          cursor = page.nextLocalSequence;
+          state = { ...state, cursors: { ...state.cursors, [subscription.subscriptionId]: cursor } };
+          writePrivateJson(statePath, state);
+        }
         if (!page.hasMore) break;
       }
     }
-    return { status: 'OK', code: 'CAPTURE_OK', capturedMessageCount };
+    const covered = unavailableSubscriptionIds.length === 0;
+    const partial = !covered && unavailableSubscriptionIds.length < subscriptions.length;
+    const completedAt = new Date(now()).toISOString();
+    writePrivateJson(statePath, {
+      ...state,
+      lastSuccessfulCaptureAt: covered ? completedAt : state.lastSuccessfulCaptureAt,
+      lastPartialCaptureAt: partial ? completedAt : null,
+      unavailableSubscriptionIds,
+      lastErrorCode: covered ? null : 'CHAT_NOT_FOUND',
+    });
+    if (covered) return { status: 'OK', code: 'CAPTURE_OK', capturedMessageCount };
+    return {
+      status: partial ? 'PARTIAL' : 'BLOCKED',
+      code: partial ? 'CAPTURE_PARTIAL' : 'CHAT_NOT_FOUND',
+      capturedMessageCount,
+      unavailableSubscriptionIds,
+    };
   } catch (error) {
     try {
       const config = loadConfig(configPath);
       const state = loadState(statePath, config);
-      writePrivateJson(statePath, { ...state, lastErrorCode: error?.code || 'CAPTURE_FAILED' });
+      writePrivateJson(statePath, {
+        ...state, lastErrorCode: error?.code || 'CAPTURE_FAILED', unavailableSubscriptionIds: [], lastPartialCaptureAt: null,
+      });
     } catch { /* preserve the primary failure */ }
     throw error;
   } finally {
@@ -336,7 +365,14 @@ function delay(milliseconds) { return new Promise((resolve) => setTimeout(resolv
 export async function watchCapture({ paths, run = runCapture, sleep = delay, maxIterations = Number.POSITIVE_INFINITY }) {
   let lastReportedCode = null;
   for (let iteration = 0; iteration < maxIterations; iteration += 1) {
-    try { await run(paths); lastReportedCode = null; } catch (error) {
+    try {
+      const result = await run(paths);
+      const incomplete = result?.status === 'PARTIAL' || result?.status === 'BLOCKED';
+      if (incomplete && result.code !== lastReportedCode) {
+        process.stderr.write(`${JSON.stringify({ status: result.status, code: result.code })}\n`);
+      }
+      lastReportedCode = incomplete ? result.code : null;
+    } catch (error) {
       const code = error?.code || 'CAPTURE_FAILED';
       if (code !== lastReportedCode) process.stderr.write(`${JSON.stringify({ status: 'BLOCKED', code })}\n`);
       lastReportedCode = code;
@@ -391,15 +427,20 @@ export function safeCaptureStatus(paths) {
   const revision = spawnSync('/usr/bin/git', ['-C', REPOSITORY_ROOT, 'rev-parse', '--verify', 'HEAD'], {
     encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'],
   }).stdout?.trim() || null;
-  const healthy = ageSeconds <= 45 && state.lastErrorCode === null;
+  const unavailableSubscriptionIds = state.unavailableSubscriptionIds ?? [];
+  const healthy = ageSeconds <= 45 && state.lastErrorCode === null && unavailableSubscriptionIds.length === 0;
+  const partial = unavailableSubscriptionIds.length > 0 && unavailableSubscriptionIds.length < config.subscriptions.length;
+  const blocked = unavailableSubscriptionIds.length === config.subscriptions.length;
   return {
-    status: healthy ? 'READY' : 'STALE',
-    code: healthy ? 'CAPTURE_READY' : 'CAPTURE_STALE',
+    status: healthy ? 'READY' : partial ? 'PARTIAL' : blocked ? 'BLOCKED' : 'STALE',
+    code: healthy ? 'CAPTURE_READY' : partial ? 'CAPTURE_PARTIAL' : blocked ? 'CAPTURE_BLOCKED' : 'CAPTURE_STALE',
     label: CAPTURE_LABEL,
     sinkId: config.sinkId,
     subscriptions: config.subscriptions,
     intervalSeconds: config.pollIntervalSeconds,
     lastSuccessfulCaptureAt: state.lastSuccessfulCaptureAt,
+    lastPartialCaptureAt: state.lastPartialCaptureAt ?? null,
+    unavailableSubscriptionIds,
     heartbeatAgeSeconds: ageSeconds,
     healthy,
     lastError: state.lastErrorCode,
@@ -427,7 +468,12 @@ export async function captureMain(argv) {
     const state = seedCapture({ configPath: paths.configPath, statePath: paths.statePath, initialCursors: readStdinJson() });
     printJson({ status: 'SEEDED', code: 'CAPTURE_SEEDED', seededAt: state.seededAt }); return;
   }
-  if (command === 'run') { const result = await runCapture(paths); printJson(result); return; }
+  if (command === 'run') {
+    const result = await runCapture(paths);
+    if (result.status === 'PARTIAL' || result.status === 'BLOCKED') process.exitCode = 1;
+    printJson(result);
+    return;
+  }
   if (command === 'watch') { await watchCapture({ paths }); return; }
   if (command === 'status') { printJson(safeCaptureStatus(paths)); return; }
   if (command === 'install') { printJson({ ...installCaptureLaunchAgent(paths), installed: true }); return; }

@@ -159,6 +159,12 @@ function validateState(input, config) {
   if (expectedIds.length !== actualIds.length || expectedIds.some((id, index) => id !== actualIds[index])) {
     throw new MonitorError('MONITOR_STATE_MISMATCH', 'The connector state does not match its subscriptions.');
   }
+  const unavailable = state.unavailableSubscriptionIds ?? [];
+  if (!Array.isArray(unavailable) || new Set(unavailable).size !== unavailable.length
+    || unavailable.some((id) => !expectedIds.includes(id))
+    || !(state.lastPartialPollAt == null || validTimestamp(state.lastPartialPollAt))) {
+    throw new MonitorError('MONITOR_STATE_INVALID', 'The WhatsApp connector failure state is invalid.');
+  }
   for (const value of Object.values(state.cursors)) {
     if (!Number.isSafeInteger(value) || value < 0) throw new MonitorError('MONITOR_STATE_INVALID', 'A WhatsApp cursor is invalid.');
   }
@@ -197,15 +203,21 @@ function pollRequest(config, cursors) {
   };
 }
 
-function validatePollResults(output, config) {
-  if (output === null || typeof output !== 'object' || !Array.isArray(output.results)) {
+function validatePollResults(output, config, cursors = null) {
+  if (output === null || typeof output !== 'object' || !Array.isArray(output.results)
+    || output.results.length !== config.subscriptions.length) {
     throw new MonitorError('MONITOR_POLL_INVALID', 'The local-store poll returned an invalid result.');
   }
   const byId = new Map(output.results.map((result) => [result?.sourceId, result]));
   if (byId.size !== config.subscriptions.length) throw new MonitorError('MONITOR_POLL_INVALID', 'The poll returned incomplete results.');
   return config.subscriptions.map(({ subscriptionId }) => {
     const result = byId.get(subscriptionId);
-    if (!result || !Number.isSafeInteger(result.newestLocalSequence) || result.newestLocalSequence < 0
+    if (cursors !== null && result?.errorCode === 'CHAT_NOT_FOUND') {
+      return { sourceId: subscriptionId, errorCode: result.errorCode };
+    }
+    if (!result || result.errorCode !== undefined
+      || !Number.isSafeInteger(result.newestLocalSequence) || result.newestLocalSequence < 0
+      || (cursors !== null && result.newestLocalSequence < cursors[subscriptionId])
       || !Number.isSafeInteger(result.newIncomingCount) || result.newIncomingCount < 0) {
       throw new MonitorError('MONITOR_POLL_INVALID', 'The poll returned invalid markers.');
     }
@@ -280,6 +292,20 @@ async function deliverPending({ config, state, statePath, notify, now }) {
   }
 }
 
+async function recordPollFailure({ error, config, state, statePath, notify, now }) {
+  const fingerprint = createHash('sha256').update(String(error?.code || error?.name || 'ERROR')).digest('hex');
+  const firstOccurrence = state.lastErrorFingerprint !== fingerprint;
+  const alertedAt = Date.parse(state.lastErrorAlertAt ?? '');
+  const reminderDue = !firstOccurrence && !(Date.parse(isoNow(now)) - alertedAt < ERROR_REMINDER_MS);
+  let lastErrorAlertAt = state.lastErrorAlertAt ?? null;
+  if (firstOccurrence || reminderDue) {
+    await notify(config.notificationTitle, firstOccurrence ? 'WhatsApp monitoring needs attention' : 'WhatsApp monitoring still needs attention');
+    lastErrorAlertAt = isoNow(now);
+  }
+  writePrivateJson(statePath, { ...state, lastErrorFingerprint: fingerprint, lastErrorAlertAt });
+  error.monitorFirstOccurrence = firstOccurrence;
+}
+
 export async function runMonitor({ configPath, statePath, lockPath, poll = pollLocalChats, notify = defaultNotify, now = () => new Date().toISOString() }) {
   const release = acquireProcessLock(lockPath);
   if (release === null) return { status: 'BUSY', code: 'MONITOR_ALREADY_RUNNING' };
@@ -287,43 +313,55 @@ export async function runMonitor({ configPath, statePath, lockPath, poll = pollL
     const config = loadConfig(configPath);
     let state = loadState(statePath, config);
     state = await deliverPending({ config, state, statePath, notify, now });
+    let results;
     try {
-      const results = validatePollResults(await poll(pollRequest(config, state.cursors)), config);
-      const timestamp = isoNow(now);
-      const candidates = results.filter(({ newIncomingCount }) => newIncomingCount > 0).map((result) => ({
-        eventId: `whatsapp:${result.sourceId}:${result.newestLocalSequence}`,
-        source: 'whatsapp', kind: 'messages.available', subscriptionId: result.sourceId,
-        observedAt: timestamp, payload: { incomingCount: result.newIncomingCount },
-      }));
-      state = {
-        ...state,
-        lastSuccessfulPollAt: timestamp,
-        cursors: Object.fromEntries(results.map((result) => [result.sourceId, result.newestLocalSequence])),
-        queue: enqueueEvents(state.queue, candidates),
-        lastErrorFingerprint: null,
-        lastErrorAlertAt: null,
-      };
-      writePrivateJson(statePath, state);
-      state = await deliverPending({ config, state, statePath, notify, now });
-      return {
-        status: 'OK', code: 'MONITOR_POLL_OK',
-        newIncomingCount: results.reduce((sum, result) => sum + result.newIncomingCount, 0),
-        queuedEventCount: candidates.length,
-      };
+      results = validatePollResults(await poll(pollRequest(config, state.cursors)), config, state.cursors);
     } catch (error) {
-      const fingerprint = createHash('sha256').update(String(error?.code || error?.name || 'ERROR')).digest('hex');
-      const firstOccurrence = state.lastErrorFingerprint !== fingerprint;
-      const alertedAt = Date.parse(state.lastErrorAlertAt ?? '');
-      const reminderDue = !firstOccurrence && !(Date.parse(isoNow(now)) - alertedAt < ERROR_REMINDER_MS);
-      let lastErrorAlertAt = state.lastErrorAlertAt ?? null;
-      if (firstOccurrence || reminderDue) {
-        await notify(config.notificationTitle, firstOccurrence ? 'WhatsApp monitoring needs attention' : 'WhatsApp monitoring still needs attention');
-        lastErrorAlertAt = isoNow(now);
-      }
-      writePrivateJson(statePath, { ...state, lastErrorFingerprint: fingerprint, lastErrorAlertAt });
-      error.monitorFirstOccurrence = firstOccurrence;
+      await recordPollFailure({ error, config, state: {
+        ...state,
+        unavailableSubscriptionIds: [],
+        lastPartialPollAt: null,
+      }, statePath, notify, now });
       throw error;
     }
+    const checked = results.filter(({ errorCode }) => errorCode === undefined);
+    const unavailableSubscriptionIds = results.filter(({ errorCode }) => errorCode === 'CHAT_NOT_FOUND').map(({ sourceId }) => sourceId);
+    const covered = unavailableSubscriptionIds.length === 0;
+    const timestamp = isoNow(now);
+    const candidates = checked.filter(({ newIncomingCount }) => newIncomingCount > 0).map((result) => ({
+      eventId: `whatsapp:${result.sourceId}:${result.newestLocalSequence}`,
+      source: 'whatsapp', kind: 'messages.available', subscriptionId: result.sourceId,
+      observedAt: timestamp, payload: { incomingCount: result.newIncomingCount },
+    }));
+    state = {
+      ...state,
+      lastSuccessfulPollAt: covered ? timestamp : state.lastSuccessfulPollAt,
+      lastPartialPollAt: !covered && checked.length > 0 ? timestamp : null,
+      unavailableSubscriptionIds,
+      cursors: { ...state.cursors, ...Object.fromEntries(checked.map((result) => [result.sourceId, result.newestLocalSequence])) },
+      queue: enqueueEvents(state.queue, candidates),
+      lastErrorFingerprint: covered ? null : state.lastErrorFingerprint,
+      lastErrorAlertAt: covered ? null : state.lastErrorAlertAt,
+    };
+    writePrivateJson(statePath, state);
+    try {
+      state = await deliverPending({ config, state, statePath, notify, now });
+    } catch (error) {
+      await recordPollFailure({ error, config, state: loadState(statePath, config), statePath, notify, now });
+      throw error;
+    }
+    if (!covered) {
+      const error = new LocalStoreError('CHAT_NOT_FOUND', 'No local-store chat matches a configured selector.');
+      await recordPollFailure({ error, config, state, statePath, notify, now });
+      if (checked.length === 0) throw error;
+    }
+    return {
+      status: covered ? 'OK' : 'PARTIAL',
+      code: covered ? 'MONITOR_POLL_OK' : 'MONITOR_POLL_PARTIAL',
+      newIncomingCount: checked.reduce((sum, result) => sum + result.newIncomingCount, 0),
+      queuedEventCount: candidates.length,
+      ...(covered ? {} : { unavailableSubscriptionIds }),
+    };
   } finally {
     release();
   }
@@ -332,14 +370,19 @@ export async function runMonitor({ configPath, statePath, lockPath, poll = pollL
 function delay(milliseconds) { return new Promise((resolve) => setTimeout(resolve, milliseconds)); }
 
 export async function watchMonitor({ paths, run = runMonitor, sleep = delay, intervalMilliseconds = 5_000, maxIterations = Number.POSITIVE_INFINITY, reportError = (error) => {
-  if (error?.monitorFirstOccurrence !== false) process.stderr.write(`${JSON.stringify({ status: 'BLOCKED', code: error?.code || 'MONITOR_FAILED' })}\n`);
+  if (error?.monitorFirstOccurrence !== false) process.stderr.write(`${JSON.stringify({ status: error?.status || 'BLOCKED', code: error?.code || 'MONITOR_FAILED' })}\n`);
 } }) {
   if (intervalMilliseconds !== 5_000 || !(maxIterations === Number.POSITIVE_INFINITY || (Number.isSafeInteger(maxIterations) && maxIterations > 0))) {
     throw new MonitorError('INVALID_WATCH_LOOP', 'The connector watch-loop configuration is invalid.');
   }
   let lastReportedCode = null;
   for (let iteration = 0; iteration < maxIterations; iteration += 1) {
-    try { await run(paths); lastReportedCode = null; } catch (error) {
+    try {
+      const result = await run(paths);
+      const partial = result?.status === 'PARTIAL';
+      if (partial && result.code !== lastReportedCode) reportError(result);
+      lastReportedCode = partial ? result.code : null;
+    } catch (error) {
       const code = error?.code || 'MONITOR_FAILED';
       if (error?.monitorFirstOccurrence !== false && code !== lastReportedCode) reportError(error);
       lastReportedCode = code;
@@ -375,7 +418,11 @@ export function safeStatus(paths) {
   const heartbeatAgeSeconds = Math.max(0, Math.round((Date.now() - new Date(state.lastSuccessfulPollAt).getTime()) / 1000));
   const queuedEventCount = state.queue.filter(({ status }) => status === 'pending').length;
   const failedEventCount = state.queue.filter(({ status }) => status === 'failed').length;
-  const healthy = heartbeatAgeSeconds <= 15 && queuedEventCount === 0 && failedEventCount === 0 && state.lastErrorFingerprint === null;
+  const unavailableSubscriptionIds = state.unavailableSubscriptionIds ?? [];
+  const healthy = heartbeatAgeSeconds <= 15 && queuedEventCount === 0 && failedEventCount === 0
+    && state.lastErrorFingerprint === null && unavailableSubscriptionIds.length === 0;
+  const partial = unavailableSubscriptionIds.length > 0 && unavailableSubscriptionIds.length < config.subscriptions.length;
+  const blocked = unavailableSubscriptionIds.length === config.subscriptions.length;
   const revisionResult = spawnSync('/usr/bin/git', ['-C', REPOSITORY_ROOT, 'rev-parse', '--verify', 'HEAD'], {
     encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'],
   });
@@ -383,11 +430,14 @@ export function safeStatus(paths) {
     ? revisionResult.stdout.trim()
     : null;
   return {
-    status: healthy ? 'READY' : 'STALE', code: healthy ? 'MONITOR_READY' : 'MONITOR_STALE',
+    status: healthy ? 'READY' : partial ? 'PARTIAL' : blocked ? 'BLOCKED' : 'STALE',
+    code: healthy ? 'MONITOR_READY' : partial ? 'MONITOR_PARTIAL' : blocked ? 'MONITOR_BLOCKED' : 'MONITOR_STALE',
     label: LABEL, intervalSeconds: config.pollIntervalSeconds,
     subscriptions: config.subscriptions.map(({ subscriptionId, displayName }) => ({ subscriptionId, displayName })),
     seededAt: state.seededAt, lastSuccessfulPollAt: state.lastSuccessfulPollAt, heartbeatAgeSeconds,
-    healthy, queuedEventCount, failedEventCount, lastError: state.lastErrorFingerprint !== null,
+    lastPartialPollAt: state.lastPartialPollAt ?? null,
+    unavailableSubscriptionIds,
+    healthy, queuedEventCount, failedEventCount, lastError: state.lastErrorFingerprint !== null || unavailableSubscriptionIds.length > 0,
     runtimeVersion: RUNTIME_VERSION, runtimeRevision,
   };
 }
@@ -530,7 +580,12 @@ export async function main(argv = process.argv.slice(2)) {
   if (command === 'configure') { const saved = configureMonitor({ config: readStdinJson(), configPath: paths.configPath, replace: argv.includes('--replace') }); printJson({ status: 'CONFIGURED', code: 'MONITOR_CONFIGURED', subscriptionCount: saved.subscriptions.length }); return; }
   if (command === 'doctor') { inspectLocalStore(); printJson({ status: 'READY', code: 'MONITOR_DOCTOR_OK', readOnly: true }); return; }
   if (command === 'seed') { const state = await seedMonitor({ ...paths }); printJson({ status: 'SEEDED', code: 'MONITOR_SEEDED', seededAt: state.seededAt, subscriptionCount: Object.keys(state.cursors).length }); return; }
-  if (command === 'run') { const result = await runMonitor({ ...paths }); if (result.newIncomingCount > 0) printJson(result); return; }
+  if (command === 'run') {
+    const result = await runMonitor({ ...paths });
+    if (result.status === 'PARTIAL') process.exitCode = 1;
+    if (result.status === 'PARTIAL' || result.newIncomingCount > 0) printJson(result);
+    return;
+  }
   if (command === 'watch') { await watchMonitor({ paths }); return; }
   if (command === 'status') { printJson(safeStatus(paths)); return; }
   if (command === 'install') { printJson({ ...installLaunchAgent(paths), installed: true }); return; }

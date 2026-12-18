@@ -5,13 +5,15 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { writePrivateJson } from '../core/private-state.mjs';
+import { LocalStoreError } from '../connectors/whatsapp/local-store.mjs';
 import {
   configureCapture,
   runCapture,
+  safeCaptureStatus,
   seedCapture,
 } from '../connectors/whatsapp/capture-worker.mjs';
 
-function fixture(t) {
+function fixture(t, names = ['chat']) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'whatsapp-capture-test-'));
   const destinationRoot = path.join(root, 'repo');
   mkdirSync(path.join(destinationRoot, '.git'), { recursive: true });
@@ -25,10 +27,10 @@ function fixture(t) {
     schemaVersion: 1,
     pollIntervalSeconds: 5,
     notificationTitle: 'Safe title',
-    subscriptions: [{
-      subscriptionId: 'project/chat', displayName: 'Safe Chat',
-      selector: { expectedChatName: 'Private exact chat' },
-    }],
+    subscriptions: names.map((name) => ({
+      subscriptionId: `project/${name}`, displayName: 'Safe Chat',
+      selector: { expectedChatName: `Private exact ${name}` },
+    })),
   });
   configureCapture({
     configPath: paths.configPath,
@@ -39,13 +41,13 @@ function fixture(t) {
       destinationRoot,
       destinationRelativeDirectory: 'evidence/whatsapp-inbox',
       timeZone: 'America/New_York',
-      subscriptions: ['project/chat'],
+      subscriptions: names.map((name) => `project/${name}`),
     },
   });
   seedCapture({
     configPath: paths.configPath,
     statePath: paths.statePath,
-    initialCursors: { 'project/chat': 10 },
+    initialCursors: Object.fromEntries(names.map((name) => [`project/${name}`, 10])),
     now: () => '2026-09-17T12:00:00.000Z',
   });
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -103,6 +105,53 @@ test('capture worker is idempotent when a persisted batch is replayed', async (t
 
   const lines = readFileSync(path.join(destinationRoot, 'evidence/whatsapp-inbox/2026-09-17.jsonl'), 'utf8').trim().split('\n');
   assert.equal(lines.length, 1);
+});
+
+test('capture worker saves healthy evidence during a missing binding and resumes the exact cursor on recovery', async (t) => {
+  const { paths, destinationRoot } = fixture(t, ['missing', 'chat']);
+  const seededAt = '2026-09-17T12:00:00.000Z';
+  const captureFile = path.join(destinationRoot, 'evidence/whatsapp-inbox/2026-09-17.jsonl');
+  let missing = true;
+  const readAfter = ({ expectedChatName, afterLocalSequence }) => {
+    if (missing && expectedChatName === 'Private exact missing') {
+      throw new LocalStoreError('CHAT_NOT_FOUND', 'Private lookup failure');
+    }
+    const messages = afterLocalSequence === 10 ? [{
+      messageId: 'message-11', localSequence: 11, direction: 'incoming', sender: 'Safe Chat',
+      text: 'Fixture message', textTruncated: false, timestamp: '2026-09-17T14:00:00.000Z', media: null,
+    }] : [];
+    return { nextLocalSequence: 11, newestLocalSequence: 11, hasMore: false, messages };
+  };
+  const run = () => runCapture({ ...paths, readAfter, now: () => '2026-09-17T14:02:00.000Z' });
+  assert.deepEqual(await run(), {
+    status: 'PARTIAL', code: 'CAPTURE_PARTIAL', capturedMessageCount: 1,
+    unavailableSubscriptionIds: ['project/missing'],
+  });
+  const partial = safeCaptureStatus(paths);
+  assert.equal(partial.status, 'PARTIAL');
+  assert.equal(partial.healthy, false);
+  assert.equal(partial.lastSuccessfulCaptureAt, seededAt);
+  assert.ok(partial.lastPartialCaptureAt > seededAt);
+  assert.deepEqual(JSON.parse(readFileSync(paths.statePath, 'utf8')).cursors, { 'project/missing': 10, 'project/chat': 11 });
+  assert.equal((await run()).capturedMessageCount, 0);
+  assert.equal(readFileSync(captureFile, 'utf8').trim().split('\n').length, 1);
+
+  const blocked = await runCapture({ ...paths, readAfter: () => {
+    throw new LocalStoreError('CHAT_NOT_FOUND', 'Private lookup failure');
+  } });
+  assert.equal(blocked.status, 'BLOCKED');
+  assert.equal(safeCaptureStatus(paths).status, 'BLOCKED');
+  assert.equal(safeCaptureStatus(paths).lastSuccessfulCaptureAt, seededAt);
+
+  missing = false;
+  const recovered = await run();
+  assert.deepEqual(recovered, { status: 'OK', code: 'CAPTURE_OK', capturedMessageCount: 1 });
+  const rows = readFileSync(captureFile, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(rows.map(({ subscriptionId }) => subscriptionId), ['project/chat', 'project/missing']);
+  const complete = safeCaptureStatus(paths);
+  assert.equal(complete.lastError, null);
+  assert.equal(complete.lastPartialCaptureAt, null);
+  assert.ok(complete.lastSuccessfulCaptureAt > seededAt);
 });
 
 test('capture worker copies available media under a neutral private filename', async (t) => {

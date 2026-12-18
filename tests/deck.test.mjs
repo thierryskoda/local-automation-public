@@ -38,7 +38,7 @@ function snapshot(home, nowMs = NOW) {
     nowMs,
     launchctl: () => new Map([['org.localautomation.github-local-runner', { pid: null }], ['org.localautomation.github-local-runner-watchdog', { pid: null }], ['org.localautomation.local-automation.whatsapp', { pid: 1 }], ['org.localautomation.local-automation.whatsapp-capture', { pid: 2 }]]),
     whatsappStatus: () => ({ healthy: true, heartbeatAgeSeconds: 4, failedEventCount: 0, subscriptions: [{ subscriptionId: 'widgets/group', displayName: 'Team chat' }] }),
-    captureStatus: () => { throw Object.assign(new Error(SECRET), { code: 'CAPTURE_DESTINATION_INVALID' }); },
+    captureStatus: () => ({ healthy: true, subscriptions: ['widgets/group'] }),
     slackStatus: () => null,
   });
 }
@@ -95,7 +95,7 @@ test('deck snapshot maps listeners to handlers without leaking output, titles, o
   assert.deepEqual(review.running.map(({ ref, url }) => [ref, url]), [['PR #7', 'https://github.com/Team/widgets/pull/7']]);
   assert.equal(widgets.inputs.find((input) => input.source === 'github').detail, 'on PRs by alice or bob');
   assert.deepEqual(widgets.inputs.find((input) => input.source === 'whatsapp').handlers, ['widgets:notify', 'widgets:capture']);
-  assert.equal(widgets.handlers.find((handler) => handler.kind === 'capture').attention, 'capture is blocked');
+  assert.equal(widgets.handlers.find((handler) => handler.kind === 'capture').attention, null);
 
   const codex = local.handlers.find((handler) => handler.kind === 'chat');
   assert.equal(codex.about, ABOUT.chat);
@@ -153,6 +153,94 @@ test('deck shows a source problem once, on the projects that source feeds', () =
   const local = result.projects.find((project) => project.id === 'local-automation');
   assert.deepEqual(widgets.problems, ['GitHub runner: not loaded in launchd', 'WhatsApp: checked 3 days ago, 2 alerts failed']);
   assert.deepEqual(local.problems, ['GitHub runner: not loaded in launchd']);
+});
+
+test('deck reports WhatsApp partial coverage with independent freshness and full-check times', () => {
+  const home = fakeHome();
+  const subscriptions = [
+    { subscriptionId: 'widgets/group', displayName: 'Team chat' },
+    { subscriptionId: 'widgets-extra/chat', displayName: 'Other chat' },
+    { subscriptionId: 'notify-only/chat', displayName: 'Notification only' },
+  ];
+  const partialStatus = {
+    status: 'PARTIAL', healthy: false, heartbeatAgeSeconds: 3 * 86400,
+    unavailableSubscriptionIds: [SECRET],
+  };
+  const show = (nowMs, status = 'PARTIAL') => {
+    const result = collectSnapshot({
+      home, nowMs,
+      launchctl: () => new Map([['org.localautomation.local-automation.whatsapp', { pid: 1 }], ['org.localautomation.local-automation.whatsapp-capture', { pid: 2 }]]),
+      whatsappStatus: () => ({
+        ...partialStatus, status, subscriptions, intervalSeconds: 5, failedEventCount: 2,
+        lastPartialPollAt: new Date(NOW - 5000).toISOString(),
+      }),
+      captureStatus: () => ({
+        ...partialStatus, status, subscriptions: ['widgets/group', 'widgets-extra/chat'], intervalSeconds: 15,
+        lastPartialCaptureAt: new Date(NOW - 15_000).toISOString(),
+      }),
+      slackStatus: () => null,
+    });
+    const widgets = result.projects.find(({ id }) => id === 'widgets');
+    assert.equal(JSON.stringify(result).includes(SECRET), false);
+    assert.equal(result.projects.find(({ id }) => id === 'notify-only').handlers.some(({ kind }) => kind === 'capture'), false);
+    return {
+      notify: widgets.problems.find((problem) => problem.startsWith('WhatsApp: ')),
+      capture: widgets.handlers.find(({ kind }) => kind === 'capture').attention,
+    };
+  };
+
+  assert.deepEqual(show(NOW), {
+    notify: 'WhatsApp: partial coverage, checked 5s ago, last full check 3 days ago, 2 alerts failed',
+    capture: 'partial coverage, checked 15s ago, last full check 3 days ago',
+  });
+  assert.deepEqual(show(NOW + 11_000), {
+    notify: 'WhatsApp: partial coverage stale, last partial check 16s ago, last full check 3 days ago, 2 alerts failed',
+    capture: 'partial coverage, checked 26s ago, last full check 3 days ago',
+  });
+  assert.equal(show(NOW + 31_000).capture, 'partial coverage stale, last partial check 46s ago, last full check 3 days ago');
+  assert.deepEqual(show(NOW, 'BLOCKED'), {
+    notify: 'WhatsApp: blocked, last full check 3 days ago, 2 alerts failed',
+    capture: 'blocked, last full check 3 days ago',
+  });
+});
+
+test('deck reports unreadable capture status once without inventing capture bindings', () => {
+  const result = collectSnapshot({
+    home: fakeHome(), nowMs: NOW,
+    launchctl: () => new Map([['org.localautomation.local-automation.whatsapp', { pid: 1 }], ['org.localautomation.local-automation.whatsapp-capture', { pid: 2 }]]),
+    whatsappStatus: () => ({ healthy: true, heartbeatAgeSeconds: 5, subscriptions: [
+      { subscriptionId: 'widgets/group', displayName: 'Team chat' },
+      { subscriptionId: 'notify-only/chat', displayName: 'Notification only' },
+    ] }),
+    captureStatus: () => { throw new Error(SECRET); },
+    slackStatus: () => null,
+  });
+  const whatsappInputs = result.projects.flatMap(({ inputs }) => inputs.filter(({ source }) => source === 'whatsapp'));
+  assert.deepEqual(whatsappInputs.map(({ handlers }) => handlers), [['notify-only:notify'], ['widgets:notify']]);
+  assert.equal(result.projects.some(({ handlers }) => handlers.some(({ kind }) => kind === 'capture')), false);
+  assert.deepEqual(result.sourceProblems, ['WhatsApp capture: status unavailable']);
+  assert.equal(JSON.stringify(result).includes(SECRET), false);
+});
+
+test('deck preserves independent partial capture status when monitor bindings are unreadable', () => {
+  const result = collectSnapshot({
+    home: fakeHome(), nowMs: NOW,
+    launchctl: () => new Map([['org.localautomation.local-automation.whatsapp', { pid: 1 }], ['org.localautomation.local-automation.whatsapp-capture', { pid: 2 }]]),
+    whatsappStatus: () => { throw new Error(SECRET); },
+    captureStatus: () => ({
+      status: 'PARTIAL', healthy: false, subscriptions: ['widgets/group', 'capture-only/chat'],
+      unavailableSubscriptionIds: [SECRET], heartbeatAgeSeconds: 120, intervalSeconds: 15,
+      lastPartialCaptureAt: new Date(NOW - 5000).toISOString(),
+    }),
+    slackStatus: () => null,
+  });
+  assert.deepEqual(result.sourceProblems, [
+    'WhatsApp notifications: status unavailable',
+    'WhatsApp capture: partial coverage, checked 5s ago, last full check 2 min ago',
+  ]);
+  const text = JSON.stringify(result);
+  assert.equal(text.includes(SECRET) || text.includes('capture-only'), false);
+  assert.equal(result.projects.some(({ inputs }) => inputs.some(({ source }) => source === 'whatsapp')), false);
 });
 
 test('deck shows every Slack subscription as a notification input without exposing selectors or messages', () => {

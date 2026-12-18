@@ -96,7 +96,8 @@ main { max-width: 1240px; margin: 0 auto; padding: 26px 28px 56px; }
 .module-head h2 { margin: 0; font-size: 15px; font-weight: 750; letter-spacing: 0.04em; }
 .module-head { flex-wrap: wrap; }
 .module-head span { color: var(--ink-soft); font-size: 13px; font-variant-numeric: tabular-nums; }
-.module-head .problem { color: var(--bad); font-size: 13px; font-weight: 600; }
+.module-head .problem, .now .problem { color: var(--bad); font-size: 13px; font-weight: 600; }
+.now .problem { display: block; margin-top: 6px; letter-spacing: normal; }
 
 .rule-details { margin: 18px 8px 2px; border-top: 1px solid var(--rule); padding-top: 10px; color: var(--ink-soft); font-size: 12px; }
 .rule-details summary { cursor: pointer; font-weight: 650; }

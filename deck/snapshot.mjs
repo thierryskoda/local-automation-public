@@ -457,27 +457,49 @@ function addGithub({ board, services, activity, nowMs, home, base, agents }) {
   return { rules, runner: state ? { slots, running: runningTotal } : null };
 }
 
-function addWhatsapp({ board, services, agents, whatsappStatus, captureStatus }) {
+function whatsappCoverage(status, lastPartialAt, nowMs) {
+  const lastFull = `last full check ${ago(status.heartbeatAgeSeconds)}`;
+  if (status.status === 'BLOCKED') return { state: 'error', detail: `blocked, ${lastFull}` };
+  if (status.status === 'STALE') return { state: 'stale', detail: `stale, ${lastFull}` };
+  if (status.status !== 'PARTIAL') return null;
+  const partialAge = seconds(lastPartialAt, nowMs);
+  const fresh = partialAge !== null && partialAge <= 3 * status.intervalSeconds;
+  return {
+    state: fresh ? 'warn' : 'stale',
+    detail: fresh
+      ? `partial coverage, checked ${ago(partialAge)}, ${lastFull}`
+      : `partial coverage stale, last partial check ${ago(partialAge)}, ${lastFull}`,
+  };
+}
+
+function addWhatsapp({ board, services, sourceProblems, agents, whatsappStatus, captureStatus, nowMs }) {
   const monitorAgent = agents.get(LABELS.whatsapp);
   const captureAgent = agents.get(LABELS.capture);
   let monitor = null;
   try {
     monitor = whatsappStatus();
-  } catch (error) {
-    if (monitorAgent) services.push({ id: 'whatsapp', name: 'WhatsApp', state: 'error', detail: `cannot read its state (${safeCode(error)})` });
-  }
+  } catch { /* An unreadable status cannot establish notification bindings. */ }
   let capture = null;
-  let captureError = null;
   try {
     capture = captureStatus();
-  } catch (error) {
-    captureError = safeCode(error);
+  } catch { /* An unreadable status cannot establish capture bindings. */ }
+  if (!monitor && monitorAgent) sourceProblems.push('WhatsApp notifications: status unavailable');
+  const captureCoverage = capture && whatsappCoverage(capture, capture.lastPartialCaptureAt, nowMs);
+  const captureAttention = !captureAgent ? 'not loaded in launchd' : captureCoverage?.detail ?? null;
+  if (!capture && captureAgent) {
+    sourceProblems.push('WhatsApp capture: status unavailable');
+  } else if (capture && !monitor) {
+    const captureDetail = captureAttention ?? `last full check ${ago(capture.heartbeatAgeSeconds ?? null)}`;
+    sourceProblems.push(`WhatsApp capture: ${captureDetail}`);
   }
   if (monitor) {
+    const monitorCoverage = whatsappCoverage(monitor, monitor.lastPartialPollAt, nowMs);
+    const monitorDetail = monitorCoverage?.detail ?? `checked ${ago(monitor.heartbeatAgeSeconds)}`;
+    const failedAlerts = monitor.failedEventCount > 0 ? `, ${monitor.failedEventCount} alerts failed` : '';
     services.push({
       id: 'whatsapp', name: 'WhatsApp',
-      state: !monitorAgent ? 'off' : monitor.healthy ? 'ok' : 'stale',
-      detail: !monitorAgent ? 'not loaded in launchd' : monitor.failedEventCount > 0 ? `checked ${ago(monitor.heartbeatAgeSeconds)}, ${monitor.failedEventCount} alerts failed` : `checked ${ago(monitor.heartbeatAgeSeconds)}`,
+      state: !monitorAgent ? 'off' : monitorCoverage?.state ?? (monitor.healthy ? 'ok' : 'stale'),
+      detail: !monitorAgent ? 'not loaded in launchd' : monitorDetail + failedAlerts,
     });
     const captured = new Set(Array.isArray(capture?.subscriptions) ? capture.subscriptions : []);
     for (const subscription of monitor.subscriptions || []) {
@@ -487,20 +509,12 @@ function addWhatsapp({ board, services, agents, whatsappStatus, captureStatus })
       const inputId = `${project.id}:whatsapp:${subscription.subscriptionId}`;
       board.handler(project, `${project.id}:notify`, { kind: 'notify', label: 'Mac notification', about: ABOUT.notify });
       board.connect(project, { id: inputId, source: 'whatsapp', label, detail: 'new messages' }, `${project.id}:notify`);
-      if (captured.has(subscription.subscriptionId) || (captureError && captureAgent)) {
+      if (captured.has(subscription.subscriptionId)) {
         const handler = board.handler(project, `${project.id}:capture`, { kind: 'capture', label: 'Saves raw messages', about: ABOUT.capture });
-        if (captureError) handler.attention = 'capture is blocked';
+        handler.attention = captureAttention;
         board.connect(project, { id: inputId, source: 'whatsapp', label, detail: 'new messages' }, `${project.id}:capture`);
       }
     }
-  }
-  if (capture || captureAgent) {
-    let state = 'ok';
-    if (!captureAgent) state = 'off';
-    else if (captureError) state = 'error';
-    else if (!capture.healthy) state = 'stale';
-    const detail = captureError ? `blocked (${captureError})` : !captureAgent ? 'not loaded in launchd' : `saved ${ago(capture.heartbeatAgeSeconds)}`;
-    services.push({ id: 'capture', name: 'WhatsApp capture', state, detail });
   }
 }
 
@@ -557,9 +571,10 @@ export function collectSnapshot({
   const agents = launchctl();
   const board = new Board(readProjectAliases(base));
   const services = [];
+  const sourceProblems = [];
   const activity = [];
   const { runner } = addGithub({ board, services, activity, nowMs, home, base, agents });
-  addWhatsapp({ board, services, agents, whatsappStatus, captureStatus });
+  addWhatsapp({ board, services, sourceProblems, agents, whatsappStatus, captureStatus, nowMs });
   addSlack({ board, services, agents, slackStatus });
   const projects = board.toJSON().sort((a, b) => a.name.localeCompare(b.name));
   for (const project of projects) {
@@ -575,6 +590,7 @@ export function collectSnapshot({
     running: allHandlers.reduce((sum, handler) => sum + handler.running.length, 0),
     waiting: allHandlers.reduce((sum, handler) => sum + handler.waiting, 0),
     runner,
+    sourceProblems,
     projects,
     activity: recentActivity(activity, nowMs),
   };

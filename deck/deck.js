@@ -113,6 +113,9 @@ function renderNow(data) {
   if (data.runner && data.runner.slots > 1) {
     line.append(el('span', { class: 'slots' }, `GitHub runner: ${data.runner.running} of ${data.runner.slots} slots in use`));
   }
+  for (const problem of data.sourceProblems ?? []) {
+    line.append(el('span', { class: 'problem' }, problem));
+  }
 }
 
 function handlerState(handler) {

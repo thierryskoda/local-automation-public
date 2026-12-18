@@ -12,6 +12,7 @@ import {
   installLaunchAgent,
   renderLaunchAgent,
   runMonitor,
+  safeStatus,
   seedMonitor,
   watchMonitor,
   migrateLegacyState,
@@ -132,6 +133,59 @@ test('runMonitor keeps cursors and deduplicates a repeated poll failure alert', 
   assert.deepEqual(state.cursors, { 'project/lp': 12, 'project/developer': 8 });
   assert.equal(state.lastErrorFingerprint.length, 64);
   assert.equal(readFileSync(paths.statePath, 'utf8').includes('private database detail'), false);
+});
+
+test('runMonitor delivers a healthy source once and retains missing cursors until exact recovery', async (t) => {
+  const paths = makeFixture(t);
+  configureMonitor({ config: config(), configPath: paths.configPath });
+  const seededAt = '2026-12-13T18:00:00.000Z';
+  await seedMonitor({ ...paths, now: () => seededAt, poll: () => ({ results: [
+    { sourceId: 'project/lp', newestLocalSequence: 12, newIncomingCount: 0 },
+    { sourceId: 'project/developer', newestLocalSequence: 8, newIncomingCount: 0 },
+  ] }) });
+
+  const notifications = [];
+  const notify = async (_title, body) => notifications.push(body);
+  const missing = { sourceId: 'project/lp', errorCode: 'CHAT_NOT_FOUND' };
+  const healthy = { sourceId: 'project/developer', newestLocalSequence: 10, newIncomingCount: 2 };
+  const first = await runMonitor({ ...paths, notify, poll: () => ({ results: [missing, healthy] }) });
+  assert.deepEqual(first, {
+    status: 'PARTIAL', code: 'MONITOR_POLL_PARTIAL', newIncomingCount: 2,
+    queuedEventCount: 1, unavailableSubscriptionIds: ['project/lp'],
+  });
+  const second = await runMonitor({ ...paths, notify, poll: ({ subscriptions }) => {
+    assert.deepEqual(subscriptions.map(({ afterLocalSequence }) => afterLocalSequence), [12, 10]);
+    return { results: [missing, { ...healthy, newIncomingCount: 0 }] };
+  } });
+  assert.equal(second.newIncomingCount, 0);
+  assert.deepEqual(notifications, ['2 new messages from Developer', 'WhatsApp monitoring needs attention']);
+  const degraded = safeStatus(paths);
+  assert.equal(degraded.status, 'PARTIAL');
+  assert.equal(degraded.healthy, false);
+  assert.equal(degraded.lastSuccessfulPollAt, seededAt);
+  assert.ok(degraded.lastPartialPollAt > seededAt);
+  assert.deepEqual(degraded.unavailableSubscriptionIds, ['project/lp']);
+
+  await assert.rejects(runMonitor({ ...paths, notify, poll: () => ({ results: [
+    missing, { sourceId: 'project/developer', errorCode: 'CHAT_NOT_FOUND' },
+  ] }) }), { code: 'CHAT_NOT_FOUND' });
+  assert.equal(safeStatus(paths).status, 'BLOCKED');
+  assert.equal(safeStatus(paths).lastSuccessfulPollAt, seededAt);
+
+  const recovered = await runMonitor({ ...paths, notify, poll: ({ subscriptions }) => {
+    assert.deepEqual(subscriptions.map(({ afterLocalSequence }) => afterLocalSequence), [12, 10]);
+    return { results: [
+      { sourceId: 'project/lp', newestLocalSequence: 13, newIncomingCount: 1 },
+      { ...healthy, newIncomingCount: 0 },
+    ] };
+  } });
+  assert.equal(recovered.status, 'OK');
+  assert.equal(notifications.at(-1), '1 new message from LP');
+  const ready = safeStatus(paths);
+  assert.equal(ready.status, 'READY');
+  assert.equal(ready.lastPartialPollAt, null);
+  assert.ok(ready.lastSuccessfulPollAt > seededAt);
+  assert.deepEqual(ready.unavailableSubscriptionIds, []);
 });
 
 test('seedMonitor refuses to overwrite state while a poll holds the lock', async (t) => {

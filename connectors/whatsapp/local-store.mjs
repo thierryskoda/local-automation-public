@@ -516,13 +516,21 @@ export function pollLocalChats({ subscriptions, ...paths }) {
       selector: requireChatSelector(subscription),
     };
   });
+  const isSeed = requests.some(({ cursor }) => cursor === null);
   const storePaths = { ...defaultLocalStorePaths(), ...paths };
   return withReadOnlyDatabases(storePaths, (database) => ({
     status: 'LOCAL_POLL',
     code: 'LOCAL_POLL_OK',
     source: 'native-desktop-local-store',
     results: requests.map(({ sourceId, cursor, selector }) => {
-      const { session, kind } = resolveChatSession(database, selector);
+      let binding;
+      try {
+        binding = resolveChatSession(database, selector);
+      } catch (error) {
+        if (isSeed || !(error instanceof LocalStoreError) || error.code !== 'CHAT_NOT_FOUND') throw error;
+        return { sourceId, errorCode: error.code };
+      }
+      const { session, kind } = binding;
       const marker = database.prepare(`
         SELECT COALESCE(MAX(Z_PK), 0) AS newestLocalSequence
         FROM ZWAMESSAGE

@@ -384,6 +384,26 @@ test('pollLocalChats counts only incoming messages and advances past outgoing ac
   assert.equal(JSON.stringify(result).includes('Private reply'), false);
 });
 
+test('pollLocalChats isolates missing exact selectors after seeding and preserves strict seed and identity checks', (t) => {
+  const fixture = makeStore(t);
+  const missing = { sourceId: 'test/missing', expectedChatName: 'Missing Chat', afterLocalSequence: 1 };
+  const available = { sourceId: 'test/group', expectedChatName: 'Expected Group', afterLocalSequence: 1 };
+  assert.deepEqual(pollLocalChats({ ...fixture, subscriptions: [missing, available] }).results, [
+    { sourceId: 'test/missing', errorCode: 'CHAT_NOT_FOUND' },
+    { sourceId: 'test/group', chatKind: 'group', newestLocalSequence: 3, newIncomingCount: 1, seeded: false },
+  ]);
+  assert.throws(() => pollLocalChats({ ...fixture, subscriptions: [
+    { ...missing, afterLocalSequence: null }, { ...available, afterLocalSequence: null },
+  ] }), { code: 'CHAT_NOT_FOUND' });
+  assert.throws(() => pollLocalChats({ ...fixture, subscriptions: [available, {
+    sourceId: 'test/opaque',
+    expectedChatLabel: 'Opaque Chat',
+    expectedChatSessionId: 1,
+    expectedChatIdentitySha256: 'a'.repeat(64),
+    afterLocalSequence: 1,
+  }] }), { code: 'CHAT_IDENTITY_MISMATCH' });
+});
+
 test('pollLocalChats fails closed for cursor rollback and keeps opaque identity private', (t) => {
   const fixture = makeStore(t);
   const identity = localChatIdentitySha256({
