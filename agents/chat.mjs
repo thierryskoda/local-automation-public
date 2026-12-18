@@ -11,7 +11,7 @@ import { createClaudeAgent } from './claude-agent.mjs';
 import { readSessionRun } from './session-records.mjs';
 
 import { CHAT_RECEIPT_SCHEMA, KEY, THREAD_ID, assertExclusiveFresh, chatKey, digest,
-  clientCaseSequence, validateRequest } from './chat-policy.mjs';
+  clientCaseSequence, loadLocalNames, policyView, validateRequest } from './chat-policy.mjs';
 import { continuationOptions, startOptions } from './chat-options.ts';
 
 export { CHAT_RECEIPT_SCHEMA, chatKey };
@@ -28,10 +28,16 @@ function requireRequest(request) {
   return validateRequest(request, DEFAULT_CHAT_STATE_DIR);
 }
 
+// The request as the policy rules read it; receipts keep the project's own names.
+function ruleView(request) {
+  return policyView(request, loadLocalNames(DEFAULT_CHAT_STATE_DIR));
+}
+
 function requireCasePredecessor(request, stateDir) {
-  if (request.workflow !== 'client-case-review' || clientCaseSequence(request) === 1) return;
-  const previousSequence = clientCaseSequence(request) - 1;
-  const previousEvent = `client-case:${request.caseId}:turn:${previousSequence}`;
+  const names = loadLocalNames(DEFAULT_CHAT_STATE_DIR);
+  if (policyView(request, names).workflow !== 'client-case-review' || clientCaseSequence(request, names) === 1) return;
+  const previousSequence = clientCaseSequence(request, names) - 1;
+  const previousEvent = `${request.eventId.split(':', 1)[0]}:${request.caseId}:turn:${previousSequence}`;
   const expectedKey = chatKey(previousEvent, request.workflow);
   const file = receiptFile(stateDir, expectedKey);
   const previous = existsSync(file) ? readPrivateJson(file, 'CHAT_RECEIPT_INVALID', MAX_RECEIPT_BYTES) : null;
@@ -99,7 +105,7 @@ function newReceipt(request, identity) {
     schema: CHAT_RECEIPT_SCHEMA, key: request.key, eventId: request.eventId,
     workflow: request.workflow, profile: request.profile,
     intent: request.threadId ? 'continue' : 'start', textSha256: digest(request.text),
-    ...(request.workflow === 'client-case-review' || request.profile === 'project-agent' ? { request } : {}),
+    ...(ruleView(request).workflow === 'client-case-review' || ruleView(request).profile === 'project-agent' ? { request } : {}),
     requestSha256: identity, createdAt: new Date().toISOString(), state: 'pending',
   };
 }
@@ -270,10 +276,10 @@ export async function deliverChat(input, {
             delivered = await agent.sendToThread({ threadId: request.threadId,
               cwd: request.cwd, text: request.text,
               onTurnStarted: (turnId) => { receipt = save(file, receipt, { turnId }); },
-              ...continuationOptions(request) });
+              ...continuationOptions(ruleView(request)) });
           } catch (error) {
             if (error?.code !== 'CODEX_THREAD_BUSY'
-                || !['read-only-apps', 'offline-workspace-worktree', 'source-workspace-worktree'].includes(request.profile)) throw error;
+                || !['read-only-apps', 'offline-workspace-worktree', 'source-workspace-worktree'].includes(ruleView(request).profile)) throw error;
             // Desktop's queue drops sandbox overrides. A rejected turn can be
             // retried after Desktop releases the thread.
             receipt = save(file, receipt, { state: 'pending', errorCode: 'CHAT_THREAD_BUSY' });
@@ -281,7 +287,7 @@ export async function deliverChat(input, {
           }
         } else {
           delivered = await agent.startThread({ cwd: request.cwd, name: request.name,
-            text: request.text, ...startOptions(request),
+            text: request.text, ...startOptions(ruleView(request)),
             onInvoking: () => { invoked = true; },
             onCreated: (threadId) => {
               invoked = true;
@@ -298,7 +304,7 @@ export async function deliverChat(input, {
           codexErrorInfo: codexCapacityErrorInfo(error?.codexErrorInfo) });
         throw error;
       }
-      if (request.workflow === 'client-case-review'
+      if (ruleView(request).workflow === 'client-case-review'
           && (!THREAD_ID.test(delivered.threadId ?? '')
             || (request.threadId && delivered.threadId !== request.threadId))) {
         receipt = save(file, receipt, { state: 'uncertain', errorCode: 'CHAT_THREAD_MISMATCH' });
@@ -309,7 +315,7 @@ export async function deliverChat(input, {
         throw new AutomationError('CHAT_REPLY_INVALID', 'The completed chat reply is missing or too large.');
       }
       let traceFields = {};
-      if (request.workflow === 'pr-review-supervisor') {
+      if (ruleView(request).workflow === 'pr-review-supervisor') {
         try {
           traceFields = saveSupervisorTrace(stateDir, request.key, delivered.trace,
             delivered.threadId, delivered.reply, receipt.textSha256);
@@ -424,7 +430,7 @@ export async function reconcileChat(key, {
       // Reconciliation reads Codex history; a Claude session has to be checked by hand.
       throw new AutomationError('CHAT_RECONCILE_UNSUPPORTED', 'Claude chats cannot be reconciled automatically; open the session to check it.');
     }
-    if (receipt.profile === 'offline-pr-review' && receipt.errorCode === 'CODEX_LOCKDOWN_FAILED') {
+    if (ruleView(receipt).profile === 'offline-pr-review' && receipt.errorCode === 'CODEX_LOCKDOWN_FAILED') {
       throw new AutomationError('CODEX_LOCKDOWN_FAILED', 'The offline turn exposed external tools.');
     }
     const client = clientFactory();
@@ -490,9 +496,9 @@ export async function reconcileChat(key, {
       if (typeof reply !== 'string' || Buffer.byteLength(reply) > MAX_REPLY_BYTES) {
         throw new AutomationError('CHAT_REPLY_INVALID', 'The completed turn has no bounded final reply.');
       }
-      const trace = receipt.workflow === 'pr-review-supervisor'
+      const trace = ruleView(receipt).workflow === 'pr-review-supervisor'
         ? await readSupervisorTrace(client, receipt.threadId, turn.id) : null;
-      if (receipt.profile === 'offline-pr-review') await assertLockedDown(client, receipt.threadId);
+      if (ruleView(receipt).profile === 'offline-pr-review') await assertLockedDown(client, receipt.threadId);
       const traceFields = trace
         ? saveSupervisorTrace(stateDir, key, trace, receipt.threadId, reply, receipt.textSha256)
         : {};

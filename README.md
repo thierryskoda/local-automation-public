@@ -234,3 +234,27 @@ content, so choose a private destination and review the selected chats first.
 The offline writer profiles accept only verified worktrees under
 `~/Library/Application Support/Local Automation/chats/worktrees/`.
 The PR fix profile requires a separate clone under its `cursor-fix/` directory.
+
+### Project names for chat rules
+
+The [chat policy](agents/chat-policy.mjs) names its rules with neutral workflow
+and profile names such as `client-case-review` and `workspace-pr-fix`. A project
+that already sends its own names can keep them. Add an owner-only `policy.json`
+beside the chat receipts in `~/Library/Application Support/Local Automation/chats/`.
+
+```json
+{
+  "schemaVersion": 1,
+  "worktreeRoot": "/absolute/path/to/project.worktrees",
+  "profileNames": { "acme-pr-fix": "workspace-pr-fix" },
+  "workflowNames": { "acme-case-review": "client-case-review" },
+  "eventNames": { "acme-case": "client-case" }
+}
+```
+
+Every field except `schemaVersion` is optional. A local name only selects an
+existing rule, and that rule's limits still apply. Receipts and chat keys keep
+the name the project sent, so adding the file does not replay or orphan earlier
+events. `worktreeRoot` replaces the default worktree folder above. A file that is
+readable by others, has an unknown field, renames a built-in name or points at an
+unknown rule stops every chat request until it is fixed.
