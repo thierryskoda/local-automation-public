@@ -1,0 +1,11 @@
+{
+  "skill-router": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "bash \"./scripts/skill-prehook.sh\"",
+        "timeout": 5
+      }
+    ]
+  }
+}

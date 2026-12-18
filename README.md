@@ -17,6 +17,8 @@ The repository provides shared mechanics—private atomic state, overlap locks, 
 
 [Developer setup, architecture diagram and connector guide](CONTRIBUTING.md)
 
+[Operator guide: connector setup, commands, recovery and the deck](docs/operator-guide.md)
+
 ## Try it locally
 
 Run `npm run check` from the repository root to check syntax and run the tests.
